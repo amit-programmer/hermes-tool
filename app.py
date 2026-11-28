@@ -297,6 +297,13 @@ def stream_on_cpu(prompt_text: str, model_type: str = "normal", max_tokens: int 
 async def startup_event():
     """Fast server startup in Lazy-Loading mode (ZeroGPU compliant: model loads on first message inside @spaces.GPU)."""
     logger.info("Hermes-3 8B Local API Server initialized in Lazy-Loading mode (ZeroGPU compliant).")
+    if HF_TOKEN:
+        try:
+            import huggingface_hub
+            huggingface_hub.login(token=HF_TOKEN, add_to_git_credential=False)
+            logger.info("Successfully authenticated with Hugging Face Hub using HF_TOKEN.")
+        except Exception as e:
+            logger.warning(f"HF Hub login note: {e}")
 
 @app.get("/health")
 async def health_check():
@@ -395,63 +402,118 @@ async def chat_completions(req: ChatCompletionRequest):
     route_info = identify_message(last_user_msg, has_file=has_pinned, file_type=file_type)
     target_model = req.model or f"Somi-{route_info['model_type'].capitalize()}"
 
-    # STEP B: Fast Greeting (Zero GPU, Zero Model Load, <5ms)
-    if route_info["is_greeting"] and not req.stream:
+    # STEP B: Fast Greeting (Zero GPU, Zero Model Load, <1ms)
+    if route_info["is_greeting"]:
         greeting_text = GREETING_TEMPLATES[0]
         if session:
             session.add_message("user", last_user_msg)
             session.add_message("assistant", greeting_text)
-        return {
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": created_ts,
-            "model": target_model,
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": greeting_text},
-                "finish_reason": "stop"
-            }],
-            "usage": {
-                "prompt_tokens": max(len(last_user_msg.split()), 1),
-                "completion_tokens": len(greeting_text.split()),
-                "total_tokens": max(len(last_user_msg.split()), 1) + len(greeting_text.split())
-            },
-            "_gateway_metadata": {
-                "route": "greeting",
-                "execution_time_seconds": 0.002,
-                "cached": False,
-                "model_used": "template"
+        save_to_cache("chat", last_user_msg, greeting_text)
+
+        if req.stream:
+            async def stream_greeting():
+                chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": target_model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": greeting_text},
+                        "finish_reason": "stop"
+                    }]
+                }
+                yield f"data: {json.dumps(chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                stream_greeting(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "Content-Type": "text/event-stream; charset=utf-8"
+                }
+            )
+        else:
+            return {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created_ts,
+                "model": target_model,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": greeting_text},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": max(len(last_user_msg.split()), 1),
+                    "completion_tokens": len(greeting_text.split()),
+                    "total_tokens": max(len(last_user_msg.split()), 1) + len(greeting_text.split())
+                },
+                "_gateway_metadata": {
+                    "route": "greeting",
+                    "execution_time_seconds": 0.001,
+                    "cached": False,
+                    "model_used": "template"
+                }
             }
-        }
 
     # STEP C: Persistent DiskCache Fast-Path (0 GPU, <5ms)
     cached_content = get_from_cache("chat", last_user_msg)
-    if cached_content and not req.stream:
+    if cached_content:
         if session:
             session.add_message("user", last_user_msg)
             session.add_message("assistant", cached_content)
-        return {
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": created_ts,
-            "model": target_model,
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": cached_content},
-                "finish_reason": "stop"
-            }],
-            "usage": {
-                "prompt_tokens": max(len(last_user_msg.split()), 1),
-                "completion_tokens": max(len(cached_content.split()), 1),
-                "total_tokens": max(len(last_user_msg.split()), 1) + max(len(cached_content.split()), 1)
-            },
-            "_gateway_metadata": {
-                "route": route_info["route"],
-                "execution_time_seconds": 0.002,
-                "cached": True,
-                "model_used": "diskcache"
+
+        if req.stream:
+            async def stream_cached():
+                chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": target_model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": cached_content},
+                        "finish_reason": "stop"
+                    }]
+                }
+                yield f"data: {json.dumps(chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                stream_cached(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "Content-Type": "text/event-stream; charset=utf-8"
+                }
+            )
+        else:
+            return {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created_ts,
+                "model": target_model,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": cached_content},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": max(len(last_user_msg.split()), 1),
+                    "completion_tokens": max(len(cached_content.split()), 1),
+                    "total_tokens": max(len(last_user_msg.split()), 1) + max(len(cached_content.split()), 1)
+                },
+                "_gateway_metadata": {
+                    "route": route_info["route"],
+                    "execution_time_seconds": 0.002,
+                    "cached": True,
+                    "model_used": "diskcache"
+                }
             }
-        }
 
     # STEP D: Concurrency Queue Check (Max 10)
     if request_queue.full():
@@ -552,9 +614,12 @@ async def chat_completions(req: ChatCompletionRequest):
                     yield f"data: {json.dumps(chunk)}\n\n"
                     await asyncio.sleep(0)
 
-                # Persist completed assistant generation in session memory
-                if session and accumulated_text:
-                    session.add_message("assistant", "".join(accumulated_text))
+                # Persist completed assistant generation in session memory & persistent cache
+                if accumulated_text:
+                    full_streamed_answer = "".join(accumulated_text)
+                    if session:
+                        session.add_message("assistant", full_streamed_answer)
+                    save_to_cache("chat", last_user_msg, full_streamed_answer)
 
                 final_chunk = {
                     "id": completion_id,
@@ -3675,11 +3740,13 @@ try:
         if not user_message:
             return ""
 
-        # 1. Fast-Path: Direct greeting (<1ms)
-        if is_greeting(user_message):
+        clean_msg = (user_message or "").strip().lower()
+
+        # 1. Fast-Path: Direct greeting (<1ms) - Bina Model, Bina Queue
+        if is_greeting(user_message) or clean_msg in ["hi", "hello", "hey", "hii", "hiii", "helo", "hlo", "yo", "sup", "namaste", "hola"]:
             return GREETING_TEMPLATES[0]
 
-        # 2. Fast-Path: Persistent DiskCache (<5ms)
+        # 2. Fast-Path: Persistent DiskCache (<5ms) - Bina Model, Bina Queue
         cached = get_from_cache("chat", user_message)
         if cached and isinstance(cached, str):
             return cached

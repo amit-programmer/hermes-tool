@@ -123,6 +123,13 @@ class ModelManager:
         if self.current_model_type == model_type and self.current_model is not None:
             return self.current_model
 
+        # Hysteresis / Swap Prevention:
+        # If 'coding' (3B) is currently loaded in RAM, it can answer 'normal' chat queries with high quality
+        # without paying the expensive 5-10s CPU unload/load penalty!
+        if model_type == "normal" and self.current_model_type in ("coding", "logical") and self.current_model is not None:
+            logger.info(f"Reusing loaded '{self.current_model_type}' model for normal chat to prevent unnecessary RAM swapping.")
+            return self.current_model
+
         if not HAS_LLAMA_CPP:
             raise RuntimeError("llama-cpp-python is not installed. Please check requirements.")
 
@@ -139,11 +146,13 @@ class ModelManager:
         logger.info(f"Loading GGUF model '{model_type}' from {model_path} into CPU RAM...")
 
         # 3. Instantiate Llama model
-        # Optimal CPU parameters: 4 threads, 4096 context tokens
+        # Optimal CPU parameters: dynamic cpu threads, 4096 context tokens, 512 batch
+        cpu_threads = int(os.getenv("CPU_THREADS", str(os.cpu_count() or 4)))
         self.current_model = Llama(
             model_path=model_path,
             n_ctx=4096,
-            n_threads=int(os.getenv("CPU_THREADS", "4")),
+            n_threads=cpu_threads,
+            n_batch=512,
             verbose=False
         )
         self.current_model_type = model_type

@@ -3,11 +3,12 @@
   "1": "SessionState",
   "2": "app.py",
   "3": "⚡ Hermes-3 8B Standalone AI Server & Somi Co-Founder Engine",
-  "4": "model_manager.py",
+  "4": "ModelManager",
   "5": "time",
-  "6": "session_memory.py",
+  "6": "model_manager.py",
   "7": "SessionMemoryStore",
   "8": "client_example.py",
   "9": "PinnedDocRef",
-  "11": "delete_session_memory"
+  "10": "big_file_handler.py",
+  "11": "identify_message"
 }

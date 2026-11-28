@@ -19,9 +19,9 @@ import re
 from typing import Dict, Any, Optional
 
 GREETING_WORDS = {
-    "hi", "hello", "hey", "namaste", "hola", "greetings", 
+    "hi", "hello", "hey", "hii", "hiii", "helo", "hlo", "yo", "sup", "namaste", "hola", "greetings", 
     "good morning", "good afternoon", "good evening", "kaise ho",
-    "kya haal hai", "who are you", "somi kaun ho", "tum kaun ho"
+    "kya haal hai", "who are you", "somi kaun ho", "tum kaun ho", "hello somi", "hi somi"
 }
 
 CODING_KEYWORDS = {

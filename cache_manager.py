@@ -22,8 +22,10 @@ except Exception:
     _memory_cache = {}
 
 def make_key(file_name: str, question: str) -> str:
-    """Generates deterministic MD5 key from filename and query string."""
-    text = (file_name or "file") + "||" + (question or "default")
+    """Generates deterministic MD5 key from clean normalized query string without session/timestamp."""
+    fn = (file_name or "chat").strip().lower()
+    q = (question or "").strip().lower()
+    text = f"{fn}||{q}"
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 def get_from_cache(file_name: str, question: str):
@@ -46,3 +48,11 @@ def save_to_cache(file_name: str, question: str, answer):
             pass
     else:
         _memory_cache[key] = answer
+
+def get(question: str):
+    """Convenience lookup for chat responses."""
+    return get_from_cache("chat", question)
+
+def set(question: str, answer: str):
+    """Convenience persistence for chat responses."""
+    save_to_cache("chat", question, answer)
