@@ -1,0 +1,52 @@
+import sys
+sys.path.insert(0, '.')
+
+from services.guardrails import check_code, mask_sensitive
+from services.codegen_service import _validate
+from services.frontend_guard import check_frontend_ai_look
+
+def test_validation_empty():
+    err = _validate({'prompt': '', 'language': 'python'})
+    assert err is not None
+    assert 'kam se kam 5 char' in err
+
+def test_validation_invalid_lang():
+    err = _validate({'prompt': 'valid prompt here', 'language': 'ruby'})
+    assert err is not None
+    assert 'Language allowed nahi' in err
+
+def test_validation_valid():
+    err = _validate({'prompt': 'valid prompt here', 'language': 'python'})
+    assert err is None
+
+def test_guardrail_hardcoded():
+    issues = check_code('password = "12345"')
+    assert 'Hardcoded password' in issues
+
+def test_guardrail_console():
+    issues = check_code('console.log(1)')
+    assert 'console.log in production' in issues
+
+def test_mask():
+    masked = mask_sensitive('token hf_1234567890 password=secret123')
+    assert 'hf_1234****' in masked
+    assert 'password=****' in masked
+
+def test_frontend_guard_gradient():
+    issues = check_frontend_ai_look('<div style="background: linear-gradient(red, blue)">')
+    assert any('Gradient' in i for i in issues)
+
+def test_frontend_guard_buzzword():
+    issues = check_frontend_ai_look('<h1>AI-Powered Revolutionize Tool</h1>')
+    assert any('AI buzzword' in i for i in issues)
+
+if __name__ == '__main__':
+    test_validation_empty()
+    test_validation_invalid_lang()
+    test_validation_valid()
+    test_guardrail_hardcoded()
+    test_guardrail_console()
+    test_mask()
+    test_frontend_guard_gradient()
+    test_frontend_guard_buzzword()
+    print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

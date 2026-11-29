@@ -1,0 +1,130 @@
+import time
+import hashlib
+import asyncio
+import logging
+from pathlib import Path
+from services.guardrails import check_code
+
+logger = logging.getLogger('somi.codegen')
+_cache = {}
+_inflight = {}
+_idempotency = {}
+
+def _validate(req):
+    if not isinstance(req, dict):
+        return 'Body dict hona chahiye'
+    p = req.get('prompt', '')
+    if not isinstance(p, str) or len(p.strip()) < 5:
+        return 'Prompt kam se kam 5 char ka hona chahiye'
+    if len(p) > 8000:
+        return 'Prompt 8000 char se bada hai'
+    lang = req.get('language', 'python')
+    if lang not in ('python', 'javascript', 'typescript', 'html', 'sql'):
+        return 'Language allowed nahi'
+    return None
+
+async def generate_code(req, request_id, model_manager):
+    t0 = time.time()
+    err = _validate(req)
+    if err:
+        return {
+            'ok': False,
+            'error_code': 'VALIDATION_FAILED',
+            'message': err,
+            'request_id': request_id
+        }
+
+    prompt = req['prompt'].strip()
+    lang = req.get('language', 'python')
+    idem = req.get('idempotency_key', '')
+
+    if idem and idem in _idempotency:
+        return {
+            **_idempotency[idem],
+            'source': 'idempotency',
+            'elapsed_ms': int((time.time() - t0) * 1000)
+        }
+
+    cache_key = hashlib.md5(f"{lang}|{prompt.lower().strip()}".encode()).hexdigest()
+    if cache_key in _cache:
+        return {
+            'ok': True,
+            'data': _cache[cache_key],
+            'source': 'cache',
+            'elapsed_ms': int((time.time() - t0) * 1000),
+            'request_id': request_id
+        }
+
+    if cache_key in _inflight:
+        try:
+            data = await _inflight[cache_key]
+            return {
+                'ok': True,
+                'data': data,
+                'source': 'promise',
+                'elapsed_ms': int((time.time() - t0) * 1000),
+                'request_id': request_id
+            }
+        except Exception:
+            pass
+
+    fut = asyncio.Future()
+    _inflight[cache_key] = fut
+
+    try:
+        data = None
+        for attempt in range(2):
+            try:
+                sys_prompt_path = Path('prompts/codegen_system_prompt.md')
+                sys_prompt = sys_prompt_path.read_text(encoding='utf-8') if sys_prompt_path.exists() else 'You are Somi.'
+                model = await asyncio.wait_for(model_manager.get_model('coding'), timeout=15)
+                full = f"{sys_prompt}\n\nRequirement:\n{prompt}\n\nLanguage:{lang}\nOutput: sirf code + kaise test kare 3 line."
+                
+                messages = [
+                    {'role': 'system', 'content': sys_prompt},
+                    {'role': 'user', 'content': full}
+                ]
+                out = await asyncio.to_thread(
+                    model.create_chat_completion,
+                    messages=messages,
+                    max_tokens=1024,
+                    temperature=0.2
+                )
+                raw = out['choices'][0]['message']['content']
+                issues = check_code(raw)
+                if issues:
+                    raw = raw + f"\n\n# Guardrail: {','.join(issues)} - fix karke dobara check karo"
+                data = {'code': raw, 'language': lang, 'guardrail_issues': issues}
+                break
+            except asyncio.TimeoutError:
+                logger.warning(f'request_id={request_id} timeout attempt={attempt}')
+                if attempt == 1:
+                    data = {
+                        'code': '# Timeout: chhota prompt bhejo ya dobara try karo.',
+                        'language': lang,
+                        'guardrail_issues': ['timeout']
+                    }
+            except Exception as e:
+                logger.exception(f'request_id={request_id} model_fail {e}')
+                data = {
+                    'code': '# Fallback: Kuch gadbad, dobara try karo.',
+                    'language': lang,
+                    'guardrail_issues': ['fallback']
+                }
+                break
+
+        _cache[cache_key] = data
+        if idem:
+            _idempotency[idem] = {'ok': True, 'data': data, 'request_id': request_id}
+        fut.set_result(data)
+        elapsed = int((time.time() - t0) * 1000)
+        logger.info(f'request_id={request_id} code_generated elapsed_ms={elapsed} source=model')
+        return {
+            'ok': True,
+            'data': data,
+            'source': 'model',
+            'elapsed_ms': elapsed,
+            'request_id': request_id
+        }
+    finally:
+        _inflight.pop(cache_key, None)

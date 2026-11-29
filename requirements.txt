@@ -18,3 +18,4 @@ psutil
 sumy
 sentence-transformers
 huggingface_hub
+pytest>=8.0.0

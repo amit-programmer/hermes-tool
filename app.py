@@ -59,7 +59,8 @@ except Exception:
     Llama = None
     HAS_LLAMA_CPP = False
 import io
-from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Header
 from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -107,6 +108,7 @@ from cache_manager import get_from_cache, save_to_cache
 from big_file_handler import process_big_file, extract_chunks
 from router import identify_message, is_greeting
 import model_manager
+from services.codegen_service import generate_code
 import psutil
 
 class LazyQueue:
@@ -172,6 +174,28 @@ HF_SPACE_URL = (
 ).rstrip("/")
 
 START_TIME = time.time()
+
+# ---- Auth & Rate Limiting Config (Zero Hardcoding) ----
+SOMI_API_KEY = os.getenv("SOMI_API_KEY", "")  # Agar khali hai toh auth OFF (dev mode), prod me env se
+RATE_LIMIT = int(os.getenv("RATE_LIMIT", "30"))  # 1 min me 30 req per IP
+_rate = {}  # ip -> [timestamps]
+
+def _check_rate(ip: str) -> bool:
+    now = time.time()
+    lst = [t for t in _rate.get(ip, []) if now - t < 60]
+    if len(lst) >= RATE_LIMIT:
+        return False
+    lst.append(now)
+    _rate[ip] = lst
+    return True
+
+def _check_auth(auth: Optional[str] = None, api_key: Optional[str] = None) -> bool:
+    if not SOMI_API_KEY:
+        return True  # Dev mode (auth OFF if SOMI_API_KEY not configured)
+    token = (api_key or "").replace("Bearer ", "").strip()
+    if auth:
+        token = auth.replace("Bearer ", "").strip()
+    return token == SOMI_API_KEY
 
 # --- Dynamic Persona Configuration (Private & Loaded Dynamically from .env) ---
 def get_default_system_prompt() -> str:
@@ -653,6 +677,36 @@ async def direct_chat_endpoint(req: DirectChatRequest):
         "cached": cache_manager.has(msg),
         "latency_ms": round(latency_ms, 2)
     }
+
+# --- Code Generation Endpoint (Validation + Cache + Promise + Timeout + Guardrail) ---
+
+class CodeGenRequest(BaseModel):
+    prompt: str = Field(..., min_length=5, max_length=8000)
+    language: str = Field(default='python')
+    idempotency_key: Optional[str] = None
+    limit: int = Field(default=1, ge=1, le=5)
+    offset: int = Field(default=0, ge=0)
+
+@app.post('/generate_code')
+async def generate_code_endpoint(req: Request, body: CodeGenRequest, authorization: Optional[str] = Header(None)):
+    request_id = f"req_{uuid.uuid4().hex[:8]}"
+    if not _check_auth(authorization, None):
+        return JSONResponse({'ok': False, 'error_code': 'UNAUTHORIZED', 'message': 'Login chahiye', 'request_id': request_id}, status_code=401)
+    ip = req.client.host if req.client else 'unknown'
+    if not _check_rate(ip):
+        return JSONResponse({'ok': False, 'error_code': 'RATE_LIMIT', 'message': 'Thoda slow karo', 'request_id': request_id}, status_code=429)
+    active_mgr = getattr(model_manager, "model_manager", model_manager)
+    result = await generate_code(body.model_dump(), request_id, active_mgr)
+    result['pagination'] = {'limit': body.limit, 'offset': body.offset}
+    return JSONResponse(result, status_code=200 if result.get('ok') else 400)
+
+@app.get('/example-human-page', response_class=HTMLResponse)
+async def serve_example_human_page():
+    """Human Frontend example page adhering to FRONTEND_HUMAN_RULES.md"""
+    p = Path(__file__).parent / "templates_new" / "example-human-page.html"
+    if p.exists():
+        return HTMLResponse(p.read_text(encoding="utf-8"))
+    raise HTTPException(status_code=404, detail="Page not found")
 
 # --- File Extraction & Multipart Chat Endpoints (Zero Vector DB) ---
 
