@@ -1,58 +1,62 @@
 # cache_manager.py
 """
-Persistent disk-based response and extraction caching module.
-Stores extraction and QA results on persistent /data volume (or local ./my_cache)
-to eliminate duplicate model inferences and save ZeroGPU quota.
+High-Performance Dual-Tier Caching Module (RAM + Persistent DiskCache).
+Key is strictly derived from normalized prompt (ZERO session_id, ZERO timestamp).
 """
 import os
 import hashlib
 
-CACHE_DIR = "/data/my_cache" if os.path.exists("/data") else "./my_cache"
-
+CACHE_DIR = "/data/cache" if os.path.exists("/data") else "./cache"
 try:
-    from diskcache import Cache
-    HAS_DISKCACHE = True
-    try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-    except Exception:
-        pass
-    cache = Cache(CACHE_DIR)
+    os.makedirs(CACHE_DIR, exist_ok=True)
 except Exception:
-    HAS_DISKCACHE = False
-    _memory_cache = {}
+    pass
 
-def make_key(file_name: str, question: str) -> str:
-    """Generates deterministic MD5 key from clean normalized query string without session/timestamp."""
-    fn = (file_name or "chat").strip().lower()
-    q = (question or "").strip().lower()
-    text = f"{fn}||{q}"
-    return hashlib.md5(text.encode("utf-8")).hexdigest()
+_mem = {}  # RAM Fast Cache (<0.001s)
+try:
+    import diskcache
+    _disk = diskcache.Cache(CACHE_DIR)
+except Exception:
+    _disk = {}
 
-def get_from_cache(file_name: str, question: str):
-    """Retrieves cached result if present, else returns None."""
-    key = make_key(file_name, question)
-    if HAS_DISKCACHE:
+def make_key(msg: str) -> str:
+    """Deterministic MD5 from message only - zero session_id or timestamp."""
+    return hashlib.md5((msg or "").strip().lower().encode("utf-8")).hexdigest()
+
+def get(msg: str):
+    """Retrieves cached response from RAM or DiskCache."""
+    k = make_key(msg)
+    if k in _mem:
+        return _mem[k]
+    if hasattr(_disk, "get"):
         try:
-            return cache.get(key)
-        except Exception:
-            return None
-    return _memory_cache.get(key)
-
-def save_to_cache(file_name: str, question: str, answer):
-    """Persists result to cache."""
-    key = make_key(file_name, question)
-    if HAS_DISKCACHE:
-        try:
-            cache.set(key, answer, expire=86400 * 7)  # 7 days TTL
+            val = _disk.get(k)
+            if val is not None:
+                _mem[k] = val  # promote to RAM
+                return val
         except Exception:
             pass
-    else:
-        _memory_cache[key] = answer
+    return None
 
-def get(question: str):
-    """Convenience lookup for chat responses."""
-    return get_from_cache("chat", question)
+def has(msg: str) -> bool:
+    """Checks whether a response is cached in RAM or DiskCache."""
+    return get(msg) is not None
 
-def set(question: str, answer: str):
-    """Convenience persistence for chat responses."""
-    save_to_cache("chat", question, answer)
+def set(msg: str, ans: str):
+    """Persists response to both RAM and persistent DiskCache."""
+    if not ans:
+        return
+    k = make_key(msg)
+    _mem[k] = ans
+    if hasattr(_disk, "set"):
+        try:
+            _disk.set(k, ans, expire=86400 * 7)  # 7 days TTL
+        except Exception:
+            pass
+
+# Backward-compatible helpers
+def get_from_cache(file_name_or_domain: str, question: str):
+    return get(question)
+
+def save_to_cache(file_name_or_domain: str, question: str, answer: str):
+    set(question, answer)

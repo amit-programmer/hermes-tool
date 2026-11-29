@@ -1,24 +1,22 @@
 # model_manager.py
 """
 Single-Model Dynamic Memory Manager (CPU / GGUF).
-Ensures only ONE LLM resides in RAM at any given time (RAM usage capped at ~1.5GB - 2GB).
-Models are cached persistently in /data/models/ to survive restarts.
-
-Models supported:
-1. 'normal' -> Qwen2.5-1.5B-Instruct-GGUF (1.0 GB)
-2. 'coding' -> Qwen2.5-Coder-3B-Instruct-GGUF (1.9 GB)
-3. 'logical' -> DeepSeek-R1-Distill-Qwen-1.5B-GGUF (1.0 GB)
+Ensures only ONE LLM resides in RAM at any given time.
+Features:
+- Instant skip if model is already downloaded in /data/models/
+- Hysteresis: If Qwen Coder 3B is loaded, reuses it for normal chat without swapping
+- Async Lock to prevent race conditions during model initialization
 """
 import os
-import sys
 import gc
+import asyncio
 import logging
-from typing import Optional, Dict, Any
+from huggingface_hub import hf_hub_download
 
 logger = logging.getLogger("model_manager")
 
 # Models Directory: /data/models for persistent Space storage, else local fallback
-if sys.platform != "win32" and os.path.exists("/data"):
+if os.path.exists("/data"):
     BASE_MODEL_DIR = "/data/models"
 else:
     BASE_MODEL_DIR = os.path.abspath("./models")
@@ -28,35 +26,6 @@ try:
 except Exception:
     pass
 
-# Registry of GGUF models
-MODEL_REGISTRY = {
-    "normal": {
-        "repo_id": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-        "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-        "description": "General conversational queries & fast chat"
-    },
-    "coding": {
-        "repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF",
-        "filename": "qwen2.5-coder-3b-instruct-q4_k_m.gguf",
-        "description": "Code generation, debugging, refactoring"
-    },
-    "logical": {
-        "repo_id": "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",
-        "filename": "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
-        "description": "Logical reasoning, analysis, deep step-by-step thinking"
-    },
-    "vision": {
-        "repo_id": "vikhyatk/moondream2",
-        "filename": "moondream2-q4_k_m.gguf",
-        "description": "Visual document and image analysis (Moondream2 GGUF)"
-    },
-    "audio": {
-        "repo_id": "openai/whisper-tiny",
-        "filename": "whisper-tiny.bin",
-        "description": "Audio voice transcription and speech-to-text (Whisper-Tiny)"
-    }
-}
-
 try:
     from llama_cpp import Llama
     HAS_LLAMA_CPP = True
@@ -64,135 +33,145 @@ except Exception:
     Llama = None
     HAS_LLAMA_CPP = False
 
-try:
-    from huggingface_hub import hf_hub_download
-    HAS_HF_HUB = True
-except Exception:
-    hf_hub_download = None
-    HAS_HF_HUB = False
-
 
 class ModelManager:
-    """Manages dynamic loading and unloading to guarantee single-model memory footprint."""
-    
-    def __init__(self, model_dir: str = BASE_MODEL_DIR):
-        self.model_dir = model_dir
-        self.current_model_type: Optional[str] = None
+    def __init__(self):
         self.current_model = None
-        self._lock = None  # Lazily instantiated if asyncio is used
+        self.current_type = None
+        self._lock = None
 
-    def get_model_path(self, model_type: str) -> str:
-        """Returns local path or downloads GGUF from Hugging Face Hub if missing."""
-        info = MODEL_REGISTRY.get(model_type, MODEL_REGISTRY["normal"])
-        filename = info["filename"]
-        target_path = os.path.join(self.model_dir, filename)
+    @property
+    def lock(self):
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
+    @property
+    def current_model_type(self):
+        return self.current_type
+
+    def _get_path(self, model_type: str) -> str:
+        files = {
+            "normal": ("Qwen/Qwen2.5-1.5B-Instruct-GGUF", "qwen2.5-1.5b-instruct-q4_k_m.gguf"),
+            "coding": ("Qwen/Qwen2.5-Coder-3B-Instruct-GGUF", "qwen2.5-coder-3b-instruct-q4_k_m.gguf"),
+            "logic": ("bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF", "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf"),
+            "vision": ("vikhyatk/moondream2", "moondream2-q4_k_m.gguf"),
+            "audio": ("openai/whisper-tiny", "whisper-tiny.bin"),
+        }
+        mtype = model_type.lower() if model_type.lower() in files else "normal"
+        repo, fname = files[mtype]
+        target_path = os.path.join(BASE_MODEL_DIR, fname)
+
+        # Download SKIP: If file already exists locally or in /data/models, use it directly!
         if os.path.exists(target_path):
             return target_path
 
-        # Case-insensitive file check in model_dir
-        for existing in os.listdir(self.model_dir):
-            if existing.lower() == filename.lower():
-                return os.path.join(self.model_dir, existing)
+        # Case-insensitive local check
+        if os.path.exists(BASE_MODEL_DIR):
+            for existing in os.listdir(BASE_MODEL_DIR):
+                if existing.lower() == fname.lower():
+                    return os.path.join(BASE_MODEL_DIR, existing)
 
-        # Download from HF Hub
-        if HAS_HF_HUB:
-            logger.info(f"Downloading {filename} from {info['repo_id']} into {self.model_dir}...")
-            token = os.getenv("HF_TOKEN")
-            token_arg = token.strip() if token and token.strip() else None
-            downloaded = hf_hub_download(
-                repo_id=info["repo_id"],
-                filename=filename,
-                local_dir=self.model_dir,
-                token=token_arg
+        logger.info(f"Downloading {fname} from {repo} (one-time setup into {BASE_MODEL_DIR})...")
+        token = (os.getenv("HF_TOKEN") or os.getenv("HF_ACCESS_TOKEN") or "").strip()
+        token_arg = token if token else None
+        downloaded = hf_hub_download(
+            repo_id=repo,
+            filename=fname,
+            local_dir=BASE_MODEL_DIR,
+            token=token_arg
+        )
+        return downloaded
+
+    def get_model_path(self, model_type: str) -> str:
+        return self._get_path(model_type)
+
+    async def get_model(self, want_type: str):
+        want_type = want_type.lower()
+        if want_type in ("logical", "reasoning"):
+            want_type = "logic"
+
+        # 1. HYSTERESIS: Coder 3B loaded hai toh Normal/Logic ke liye swap mat karo
+        if self.current_model is not None:
+            if self.current_type == "coding" and want_type in ["normal", "logic"]:
+                return self.current_model
+            if self.current_type == want_type:
+                return self.current_model
+
+        # 2. Acquire lock so 2 concurrent requests don't load models at the same time
+        async with self.lock:
+            # Re-check under lock
+            if self.current_model is not None:
+                if self.current_type == "coding" and want_type in ["normal", "logic"]:
+                    return self.current_model
+                if self.current_type == want_type:
+                    return self.current_model
+
+            if not HAS_LLAMA_CPP:
+                raise RuntimeError("llama-cpp-python is not installed. Please check requirements.")
+
+            # Unload previous model from RAM
+            if self.current_model is not None:
+                logger.info(f"Unloading '{self.current_type}' from RAM to load '{want_type}'...")
+                del self.current_model
+                self.current_model = None
+                self.current_type = None
+                gc.collect()
+
+            path = self._get_path(want_type)
+            threads = int(os.getenv("CPU_THREADS", str(os.cpu_count() or 4)))
+            logger.info(f"Loading GGUF '{want_type}' with {threads} threads, n_batch=512 from {path}...")
+            self.current_model = Llama(
+                model_path=path,
+                n_ctx=4096,
+                n_threads=threads,
+                n_batch=512,
+                verbose=False
             )
-            return downloaded
-        else:
-            raise RuntimeError(f"huggingface_hub is not available to download {filename}")
+            self.current_type = want_type
+            logger.info(f"Model '{want_type}' successfully active in RAM.")
+            return self.current_model
 
     def load_model(self, model_type: str):
-        """
-        Loads the requested model. If a different model is already loaded,
-        the old model is evicted from RAM and garbage collected first.
-        """
-        model_type = model_type.lower()
-        if model_type not in MODEL_REGISTRY:
-            model_type = "normal"
+        """Synchronous wrapper for legacy code."""
+        # Check if running in async event loop
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                # Already in running loop, use synchronous path
+                if self.current_model is not None:
+                    if self.current_type == "coding" and model_type in ["normal", "logic"]:
+                        return self.current_model
+                    if self.current_type == model_type:
+                        return self.current_model
+                if self.current_model is not None:
+                    del self.current_model
+                    self.current_model = None
+                    self.current_type = None
+                    gc.collect()
+                path = self._get_path(model_type)
+                threads = int(os.getenv("CPU_THREADS", str(os.cpu_count() or 4)))
+                self.current_model = Llama(model_path=path, n_ctx=4096, n_threads=threads, n_batch=512, verbose=False)
+                self.current_type = model_type
+                return self.current_model
+        except Exception:
+            pass
+        return asyncio.run(self.get_model(model_type))
 
-        # If already loaded and active, return cached instance immediately
-        if self.current_model_type == model_type and self.current_model is not None:
-            return self.current_model
-
-        # Hysteresis / Swap Prevention:
-        # If 'coding' (3B) is currently loaded in RAM, it can answer 'normal' chat queries with high quality
-        # without paying the expensive 5-10s CPU unload/load penalty!
-        if model_type == "normal" and self.current_model_type in ("coding", "logical") and self.current_model is not None:
-            logger.info(f"Reusing loaded '{self.current_model_type}' model for normal chat to prevent unnecessary RAM swapping.")
-            return self.current_model
-
-        if not HAS_LLAMA_CPP:
-            raise RuntimeError("llama-cpp-python is not installed. Please check requirements.")
-
-        # 1. Unload existing model from RAM
-        if self.current_model is not None:
-            logger.info(f"Unloading previous model '{self.current_model_type}' from RAM...")
-            del self.current_model
-            self.current_model = None
-            self.current_model_type = None
-            gc.collect()
-
-        # 2. Locate model path
-        model_path = self.get_model_path(model_type)
-        logger.info(f"Loading GGUF model '{model_type}' from {model_path} into CPU RAM...")
-
-        # 3. Instantiate Llama model
-        # Optimal CPU parameters: dynamic cpu threads, 4096 context tokens, 512 batch
-        cpu_threads = int(os.getenv("CPU_THREADS", str(os.cpu_count() or 4)))
-        self.current_model = Llama(
-            model_path=model_path,
-            n_ctx=4096,
-            n_threads=cpu_threads,
-            n_batch=512,
-            verbose=False
-        )
-        self.current_model_type = model_type
-        logger.info(f"Model '{model_type}' successfully loaded.")
-        return self.current_model
-
-    def generate(
-        self,
-        prompt: str,
-        model_type: str = "normal",
-        max_tokens: int = 300,
-        temperature: float = 0.7,
-        top_p: float = 0.9,
-        stop: Optional[list] = None
-    ) -> str:
-        """
-        Executes text generation on the single active model.
-        Returns clean string output.
-        """
-        model = self.load_model(model_type)
-        if stop is None:
-            stop = ["<|im_end|>", "<|endoftext|>", "User:", "Amit:"]
-
-        output = model(
-            prompt,
+    def generate(self, prompt: str, model_type: str = "normal", max_tokens: int = 300, **kwargs) -> str:
+        """Helper to generate text directly."""
+        m = self.load_model(model_type)
+        out = m.create_chat_completion(
+            messages=[
+                {"role": "system", "content": "You are Somi, an elite AI Co-Founder."},
+                {"role": "user", "content": prompt}
+            ],
             max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop=stop
+            temperature=kwargs.get("temperature", 0.7)
         )
-        return output["choices"][0]["text"].strip()
+        return out["choices"][0]["message"]["content"]
 
 
-# Global Singleton
-manager = ModelManager()
-
-def get_model(model_type: str = "normal"):
-    """Entrypoint function to acquire current active model."""
-    return manager.load_model(model_type)
-
-def generate_text(prompt: str, model_type: str = "normal", max_tokens: int = 300) -> str:
-    """Entrypoint function to generate text directly via model manager."""
-    return manager.generate(prompt=prompt, model_type=model_type, max_tokens=max_tokens)
+model_manager = ModelManager()
+manager = model_manager
+get_model = model_manager.get_model

@@ -17,8 +17,9 @@ import uuid
 import asyncio
 import logging
 import re
+import hashlib
 from threading import Thread, Lock
-from typing import List, Optional, AsyncGenerator, Union
+from typing import List, Optional, AsyncGenerator, Union, Dict
 
 # --- ZeroGPU Compatibility Layer ---
 # CRITICAL: 'spaces' MUST be imported BEFORE 'torch' for Hugging Face ZeroGPU to intercept CUDA!
@@ -101,14 +102,45 @@ from session_memory import SessionMemoryStore, session_memory_store, PinnedDocum
 
 # Security, Caching, and Big File Chunking Modules
 from security_check import check_file, MAX_SIZE as MAX_FILE_SIZE
+import cache_manager
 from cache_manager import get_from_cache, save_to_cache
 from big_file_handler import process_big_file, extract_chunks
 from router import identify_message, is_greeting
 import model_manager
 import psutil
 
+class LazyQueue:
+    def __init__(self, maxsize=10):
+        self._maxsize = maxsize
+        self._q = None
+
+    def _get_q(self):
+        if self._q is None:
+            self._q = asyncio.Queue(maxsize=self._maxsize)
+        return self._q
+
+    def full(self):
+        return self._get_q().full()
+
+    def qsize(self):
+        if self._q is None:
+            return 0
+        return self._q.qsize()
+
+    async def put(self, item):
+        return await self._get_q().put(item)
+
+    def get_nowait(self):
+        if self._q is None:
+            return None
+        return self._get_q().get_nowait()
+
+    def task_done(self):
+        if self._q is not None:
+            self._q.task_done()
+
 # Request Queue: Limit concurrency to avoid memory exhaustion (max 10 in queue)
-request_queue = asyncio.Queue(maxsize=10)
+request_queue = LazyQueue(maxsize=10)
 
 GREETING_TEMPLATES = [
     "Namaste! Main Somi hu, tumhara AI Co-Founder. Batao, aaj kis technical challenge ya architecture pe kaam karna hai?",
@@ -358,228 +390,142 @@ async def warmup_endpoint():
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
 
+# --- Unified Chat Pipeline (In-Flight Promise, DiskCache, Hysteresis Routing) ---
+
+_inflight: Dict[str, asyncio.Future] = {}
+
+async def generate_on_zerogpu(prompt_text: str, max_tokens: int = 500) -> str:
+    """Async wrapper executing ZeroGPU heavy generation."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, generate_on_gpu_heavy, prompt_text, max_tokens)
+
+async def handle_chat(message: str, max_tokens: int = 300) -> str:
+    """
+    Unified Central Brain Pipeline:
+    1. Greeting? -> <1ms Template
+    2. Identity? -> <1ms Template (Somi AI Co-Founder)
+    3. Cache? -> <5ms DiskCache (pure MD5 key, zero session/timestamp)
+    4. Promise? -> If same prompt is currently generating, await that future
+    5. Router -> heavy (ZeroGPU) / coding / logic / normal (GGUF CPU with hysteresis)
+    6. Cache save & resolve promise
+    """
+    msg = (message or "").strip()
+    if not msg:
+        return ""
+
+    route = identify_message(msg)
+
+    # 1. Fast-Path: Greeting (<1ms, no queue, zero model load)
+    if route == "greeting":
+        return GREETING_TEMPLATES[0]
+
+    # 2. Fast-Path: Identity (<1ms, no queue, fixes Momi bug)
+    if route == "identity":
+        return "Mera naam Somi hai. Main tumhari AI Co-Founder hu. Tumhare har project, coding aur business logic me sath dungi."
+
+    # 3. Fast-Path: Persistent DiskCache (<5ms, pure MD5 hash key)
+    cached = cache_manager.get(msg)
+    if cached:
+        logger.info(f"[Cache Hit] Immediate return for query: {msg[:30]}...")
+        return cached
+
+    # 4. In-Flight Promise Deduplication (avoids duplicate concurrent model inference)
+    cache_key = hashlib.md5(msg.lower().encode("utf-8")).hexdigest()
+    if cache_key in _inflight:
+        logger.info(f"[In-Flight Dedup] Awaiting active generation for: {msg[:30]}...")
+        try:
+            return await _inflight[cache_key]
+        except Exception:
+            pass
+
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    _inflight[cache_key] = future
+
+    try:
+        # Enforce concurrency queue limit (max 10)
+        if request_queue.full():
+            raise HTTPException(status_code=429, detail="Line full hai, 5 second baad try karo.")
+        await request_queue.put(1)
+
+        try:
+            prompt = f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
+
+            # 5. Route to ZeroGPU or single active GGUF model
+            if route == "heavy":
+                try:
+                    logger.info("Routing heavy request to ZeroGPU Qwen Coder...")
+                    ans = await generate_on_zerogpu(prompt, max_tokens=max(max_tokens, 500))
+                except Exception as e:
+                    logger.warning(f"ZeroGPU fallback to CPU coding: {e}")
+                    ans = await loop.run_in_executor(None, generate_on_cpu, prompt, "coding", max_tokens)
+            else:
+                target_type = str(route)
+                logger.info(f"Routing request to CPU GGUF ({target_type})...")
+                ans = await loop.run_in_executor(None, generate_on_cpu, prompt, target_type, max_tokens)
+        finally:
+            try:
+                request_queue.get_nowait()
+                request_queue.task_done()
+            except Exception:
+                pass
+
+        ans = sanitize_assistant_output(ans)
+        if ans:
+            cache_manager.set(msg, ans)
+
+        if not future.done():
+            future.set_result(ans)
+        return ans
+    except Exception as exc:
+        if not future.done():
+            future.set_exception(exc)
+        raise exc
+    finally:
+        _inflight.pop(cache_key, None)
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatCompletionRequest):
     """
-    Core OpenAI-compatible Chat Completion endpoint with Intelligent Routing & Queuing:
-    1. Greeting Fast-Path (<5ms)
-    2. Persistent DiskCache Fast-Path (<5ms)
-    3. Concurrency Queue (max 10)
-    4. Multi-Model CPU Routing (Qwen-Coder-3B, DeepSeek-R1-1.5B, Qwen-1.5B) + ZeroGPU Fallback
+    OpenAI-compatible Chat Completion endpoint wired directly to handle_chat():
+    - Streaming (SSE) and Non-Streaming supported
+    - Preserves session rolling buffer when session_id is supplied
     """
     if not req.messages:
         raise HTTPException(status_code=400, detail="The 'messages' array must not be empty.")
 
-    # Parse and normalize custom stop tokens
-    custom_stops = None
-    if req.stop:
-        if isinstance(req.stop, str):
-            custom_stops = [req.stop]
-        elif isinstance(req.stop, list):
-            custom_stops = [s for s in req.stop if isinstance(s, str) and s]
-
-    # Extract latest user message for routing and fast-path caching
+    # Extract latest user message for routing and processing
     last_user_msg = ""
     for m in reversed(req.messages):
         if (m.role or "").strip().lower() == "user" and m.content:
             last_user_msg = m.content.strip()
             break
 
+    if not last_user_msg:
+        last_user_msg = "Hello"
+
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     created_ts = int(time.time())
+    target_model = req.model or MODEL_ID
 
-    # STEP A: Intent & Complexity Routing
-    has_pinned = False
+    # Session Memory recording
     session = None
-    file_type = None
     if req.session_id:
         session = session_memory_store.get_or_create(req.session_id)
-        has_pinned = len(session.pinned_documents) > 0
-        if has_pinned:
-            first_doc = next(iter(session.pinned_documents.values()), None)
-            if first_doc:
-                file_type = getattr(first_doc, "extension", "")
-    route_info = identify_message(last_user_msg, has_file=has_pinned, file_type=file_type)
-    target_model = req.model or f"Somi-{route_info['model_type'].capitalize()}"
+        session.add_message("user", last_user_msg)
 
-    # STEP B: Fast Greeting (Zero GPU, Zero Model Load, <1ms)
-    if route_info["is_greeting"]:
-        greeting_text = GREETING_TEMPLATES[0]
-        if session:
-            session.add_message("user", last_user_msg)
-            session.add_message("assistant", greeting_text)
-        save_to_cache("chat", last_user_msg, greeting_text)
+    # Core execution via unified brain
+    start_t = time.time()
+    ans = await handle_chat(last_user_msg, max_tokens=req.max_tokens or 300)
+    duration = time.time() - start_t
 
-        if req.stream:
-            async def stream_greeting():
-                chunk = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created_ts,
-                    "model": target_model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"role": "assistant", "content": greeting_text},
-                        "finish_reason": "stop"
-                    }]
-                }
-                yield f"data: {json.dumps(chunk)}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return StreamingResponse(
-                stream_greeting(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "Content-Type": "text/event-stream; charset=utf-8"
-                }
-            )
-        else:
-            return {
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created_ts,
-                "model": target_model,
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": greeting_text},
-                    "finish_reason": "stop"
-                }],
-                "usage": {
-                    "prompt_tokens": max(len(last_user_msg.split()), 1),
-                    "completion_tokens": len(greeting_text.split()),
-                    "total_tokens": max(len(last_user_msg.split()), 1) + len(greeting_text.split())
-                },
-                "_gateway_metadata": {
-                    "route": "greeting",
-                    "execution_time_seconds": 0.001,
-                    "cached": False,
-                    "model_used": "template"
-                }
-            }
-
-    # STEP C: Persistent DiskCache Fast-Path (0 GPU, <5ms)
-    cached_content = get_from_cache("chat", last_user_msg)
-    if cached_content:
-        if session:
-            session.add_message("user", last_user_msg)
-            session.add_message("assistant", cached_content)
-
-        if req.stream:
-            async def stream_cached():
-                chunk = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created_ts,
-                    "model": target_model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"role": "assistant", "content": cached_content},
-                        "finish_reason": "stop"
-                    }]
-                }
-                yield f"data: {json.dumps(chunk)}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return StreamingResponse(
-                stream_cached(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "Content-Type": "text/event-stream; charset=utf-8"
-                }
-            )
-        else:
-            return {
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created_ts,
-                "model": target_model,
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": cached_content},
-                    "finish_reason": "stop"
-                }],
-                "usage": {
-                    "prompt_tokens": max(len(last_user_msg.split()), 1),
-                    "completion_tokens": max(len(cached_content.split()), 1),
-                    "total_tokens": max(len(last_user_msg.split()), 1) + max(len(cached_content.split()), 1)
-                },
-                "_gateway_metadata": {
-                    "route": route_info["route"],
-                    "execution_time_seconds": 0.002,
-                    "cached": True,
-                    "model_used": "diskcache"
-                }
-            }
-
-    # STEP D: Concurrency Queue Check (Max 10)
-    if request_queue.full():
-        raise HTTPException(status_code=429, detail="Line full hai, 1 min baad try karo.")
-    await request_queue.put(1)
-
-    effective_messages = list(req.messages)
-
-    if session:
-        # If client supplied only single user turn, restore previous turns from session rolling buffer
-        if len(req.messages) == 1 and (req.messages[0].role or "").strip().lower() == "user" and len(session.messages) > 0:
-            reconstructed = [
-                Message(role=sm.role, content=sm.content, name=sm.name)
-                for sm in session.messages
-            ]
-            if not (reconstructed and reconstructed[-1].content == req.messages[0].content):
-                reconstructed.append(req.messages[0])
-            effective_messages = reconstructed
-
-        # Pinned Document Working Memory Injection
-        pinned_context = session.get_pinned_context_block()
-        if pinned_context:
-            already_in_messages = any(
-                pinned_context[:60] in (m.content or "") or
-                "[WORKING MEMORY: PINNED DOCUMENTS" in (m.content or "") or
-                "=== [DOCUMENT:" in (m.content or "")
-                for m in effective_messages
-            )
-            if not already_in_messages:
-                augmented = []
-                system_found = False
-                for m in effective_messages:
-                    if (m.role or "").strip().lower() == "system" and not system_found:
-                        augmented.append(
-                            Message(
-                                role="system",
-                                content=f"{m.content.strip()}\n\n{pinned_context}",
-                                name=m.name
-                            )
-                        )
-                        system_found = True
-                    else:
-                        augmented.append(m)
-                if not system_found:
-                    augmented.insert(
-                        0,
-                        Message(role="system", content=f"{DEFAULT_SYSTEM_PROMPT.strip()}\n\n{pinned_context}")
-                    )
-                effective_messages = augmented
-
-        # Record latest user turn into session rolling buffer
-        for m in reversed(effective_messages):
-            if (m.role or "").strip().lower() == "user" and m.content:
-                session.add_message("user", m.content, name=m.name)
-                break
-
-    prompt_text = construct_chatml_prompt(effective_messages)
-    target_model = req.model or MODEL_ID
-    completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-    created_ts = int(time.time())
+    if session and ans:
+        session.add_message("assistant", ans)
 
     # 1. Real-time Streaming (SSE)
     if req.stream:
         async def event_generator():
             try:
-                # Initial role chunk conforming to OpenAI streaming standard
                 initial_chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
@@ -593,13 +539,8 @@ async def chat_completions(req: ChatCompletionRequest):
                 }
                 yield f"data: {json.dumps(initial_chunk)}\n\n"
 
-                accumulated_text = []
-                for token_text in stream_on_cpu(
-                    prompt_text=prompt_text,
-                    model_type=route_info.get("model_type", "normal"),
-                    max_tokens=req.max_tokens or 300
-                ):
-                    accumulated_text.append(token_text)
+                words = ans.split(" ")
+                for i, word in enumerate(words):
                     chunk = {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -607,19 +548,12 @@ async def chat_completions(req: ChatCompletionRequest):
                         "model": target_model,
                         "choices": [{
                             "index": 0,
-                            "delta": {"content": token_text},
+                            "delta": {"content": (word + (" " if i < len(words) - 1 else ""))},
                             "finish_reason": None
                         }]
                     }
                     yield f"data: {json.dumps(chunk)}\n\n"
-                    await asyncio.sleep(0)
-
-                # Persist completed assistant generation in session memory & persistent cache
-                if accumulated_text:
-                    full_streamed_answer = "".join(accumulated_text)
-                    if session:
-                        session.add_message("assistant", full_streamed_answer)
-                    save_to_cache("chat", last_user_msg, full_streamed_answer)
+                    await asyncio.sleep(0.005)
 
                 final_chunk = {
                     "id": completion_id,
@@ -649,12 +583,6 @@ async def chat_completions(req: ChatCompletionRequest):
                 }
                 yield f"data: {json.dumps(err_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
-            finally:
-                try:
-                    request_queue.get_nowait()
-                    request_queue.task_done()
-                except Exception:
-                    pass
 
         return StreamingResponse(
             event_generator(),
@@ -667,47 +595,9 @@ async def chat_completions(req: ChatCompletionRequest):
             }
         )
 
-    # 2. Non-Streaming Generation
-    start_infer = time.time()
-    try:
-        is_heavy = route_info.get("route") == "heavy" or request_queue.qsize() > 5 or len(prompt_text.split()) > 500
-        if is_heavy:
-            try:
-                logger.info("Routing heavy request to ZeroGPU Qwen Coder GGUF...")
-                generated_content = generate_on_gpu_heavy(prompt_text, max_tokens=req.max_tokens or 500)
-                model_used = "ZeroGPU (Qwen Coder 3B GGUF)"
-            except Exception as e:
-                logger.warning(f"GPU nahi mila, CPU pe bhej raha hu: {e}")
-                generated_content = generate_on_cpu(prompt_text, "coding", max_tokens=req.max_tokens or 300)
-                model_used = "CPU Fallback (Qwen Coder 3B)"
-        else:
-            generated_content = generate_on_cpu(
-                prompt_text=prompt_text,
-                model_type=route_info.get("model_type", "normal"),
-                max_tokens=req.max_tokens or 300
-            )
-            model_used = f"CPU GGUF ({route_info.get('model_type', 'normal')})"
-
-        if session and generated_content:
-            session.add_message("assistant", generated_content)
-
-        # Persist response in cache
-        save_to_cache("chat", last_user_msg, generated_content)
-    except Exception as e:
-        logger.error(f"Generation error: {e}")
-        raise HTTPException(status_code=500, detail=f"Generation Error: {str(e)}")
-    finally:
-        try:
-            request_queue.get_nowait()
-            request_queue.task_done()
-        except Exception:
-            pass
-
-    duration = time.time() - start_infer
-
-    # Token usage metrics
-    prompt_tokens = max(len(prompt_text.split()), 1)
-    completion_tokens = max(len(generated_content.split()), 1)
+    # 2. Non-Streaming JSON Response
+    prompt_tokens = max(len(last_user_msg.split()), 1)
+    completion_tokens = max(len(ans.split()), 1)
 
     res_payload = {
         "id": completion_id,
@@ -719,7 +609,7 @@ async def chat_completions(req: ChatCompletionRequest):
                 "index": 0,
                 "message": {
                     "role": "assistant",
-                    "content": generated_content
+                    "content": ans
                 },
                 "finish_reason": "stop"
             }
@@ -731,8 +621,8 @@ async def chat_completions(req: ChatCompletionRequest):
         },
         "_gateway_metadata": {
             "execution_time_seconds": round(duration, 3),
-            "backend": model_used,
-            "route": route_info["route"]
+            "route": str(identify_message(last_user_msg)),
+            "cached": cache_manager.has(last_user_msg)
         }
     }
     if req.session_id:
@@ -747,77 +637,22 @@ class DirectChatRequest(BaseModel):
 @app.post("/chat")
 async def direct_chat_endpoint(req: DirectChatRequest):
     """
-    Simplified direct chat endpoint:
-    A: Router
-    B: Greeting Template (<5ms)
-    C: DiskCache (<5ms)
-    D: Concurrency Queue (max 10)
-    E: GGUF Model / ZeroGPU Fallback
+    Direct Chat Endpoint wired directly to handle_chat()
     """
     msg = (req.message or "").strip()
     if not msg:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
-    # STEP A: Router
-    route_info = identify_message(msg)
-
-    # STEP B: Fast Greeting Template
-    if route_info["is_greeting"]:
-        return {
-            "answer": GREETING_TEMPLATES[0],
-            "route": "greeting",
-            "model_used": "template",
-            "cached": False,
-            "latency_ms": 1.5
-        }
-
-    # STEP C: Cache Check
-    cached = get_from_cache("chat", msg)
-    if cached:
-        return {
-            "answer": cached,
-            "route": route_info["route"],
-            "model_used": "diskcache",
-            "cached": True,
-            "latency_ms": 2.0
-        }
-
-    # STEP D: Concurrency Queue
-    if request_queue.full():
-        raise HTTPException(status_code=429, detail="Line full hai, 1 min baad try karo.")
-    await request_queue.put(1)
-
     t0 = time.time()
-    try:
-        prompt = f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
-        is_heavy = route_info.get("route") == "heavy" or len(msg.split()) > 500
-        if is_heavy:
-            try:
-                answer = generate_on_gpu_heavy(prompt, max_tokens=req.max_tokens or 500)
-                model_used = "ZeroGPU (Qwen Coder 3B GGUF)"
-            except Exception as e:
-                logger.warning(f"GPU nahi mila, CPU pe bhej raha hu: {e}")
-                answer = generate_on_cpu(prompt, "coding", max_tokens=req.max_tokens or 300)
-                model_used = "CPU Fallback (Qwen Coder 3B)"
-        else:
-            answer = generate_on_cpu(prompt, route_info["model_type"], max_tokens=req.max_tokens or 300)
-            model_used = f"CPU GGUF ({route_info['model_type']})"
+    answer = await handle_chat(msg, max_tokens=req.max_tokens or 300)
+    latency_ms = (time.time() - t0) * 1000.0
 
-        save_to_cache("chat", msg, answer)
-        latency = (time.time() - t0) * 1000.0
-        return {
-            "answer": answer,
-            "route": route_info["route"],
-            "model_used": model_used,
-            "cached": False,
-            "latency_ms": round(latency, 2)
-        }
-    finally:
-        try:
-            request_queue.get_nowait()
-            request_queue.task_done()
-        except Exception:
-            pass
+    return {
+        "answer": answer,
+        "route": str(identify_message(msg)),
+        "cached": cache_manager.has(msg),
+        "latency_ms": round(latency_ms, 2)
+    }
 
 # --- File Extraction & Multipart Chat Endpoints (Zero Vector DB) ---
 
@@ -3739,62 +3574,15 @@ try:
     async def gradio_chat_fn(user_message, history):
         if not user_message:
             return ""
-
-        clean_msg = (user_message or "").strip().lower()
-
-        # 1. Fast-Path: Direct greeting (<1ms) - Bina Model, Bina Queue
-        if is_greeting(user_message) or clean_msg in ["hi", "hello", "hey", "hii", "hiii", "helo", "hlo", "yo", "sup", "namaste", "hola"]:
-            return GREETING_TEMPLATES[0]
-
-        # 2. Fast-Path: Persistent DiskCache (<5ms) - Bina Model, Bina Queue
-        cached = get_from_cache("chat", user_message)
-        if cached and isinstance(cached, str):
-            return cached
-
-        # 3. Concurrency Queue (max 10 in queue)
-        if request_queue.full():
-            return "⏳ Server load high hai (Queue full). Kripya 5 second baad dobara try karein."
-
-        await request_queue.put(1)
-        try:
-            conversation = []
-            if history:
-                for h in history:
-                    if isinstance(h, (list, tuple)) and len(h) >= 2:
-                        if h[0]: conversation.append(Message(role="user", content=str(h[0])))
-                        if h[1]: conversation.append(Message(role="assistant", content=str(h[1])))
-            conversation.append(Message(role="user", content=user_message))
-
-            prompt = construct_chatml_prompt(conversation)
-            route_info = identify_message(user_message)
-            if route_info.get("route") == "heavy":
-                try:
-                    ans = generate_on_gpu_heavy(prompt, 500)
-                except Exception:
-                    ans = generate_on_cpu(prompt, "coding", 300)
-            else:
-                target_type = route_info.get("model_type", "normal")
-                ans = generate_on_cpu(prompt, target_type, 300)
-
-            ans = sanitize_assistant_output(ans)
-            if ans:
-                save_to_cache("chat", user_message, ans)
-            return ans
-        except Exception as e:
-            return f"❌ Error: {str(e)}"
-        finally:
-            try:
-                request_queue.get_nowait()
-                request_queue.task_done()
-            except Exception:
-                pass
+        return await handle_chat(user_message.strip())
 
     demo = gr.ChatInterface(
         fn=gradio_chat_fn,
         title="Somi Multi-Model AI Co-Founder",
-        description="GGUF CPU & ZeroGPU accelerated AI co-founder running Qwen Coder, DeepSeek R1 & Qwen 1.5B."
+        description="Unified Somi Gateway: Fast-path Greetings & Identity (<1ms), DiskCache (<5ms), In-Flight Promise Dedup & Dynamic GGUF Routing."
     )
 
+    # Mount Gradio WITHOUT demo.queue() to eliminate double queueing and thread contention
     app = gr.mount_gradio_app(app, demo, path="/gradio")
     logger.info("Gradio UI mounted on /gradio.")
 
