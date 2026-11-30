@@ -119,13 +119,13 @@ class ModelManager:
                 gc.collect()
 
             path = self._get_path(want_type)
-            threads = int(os.getenv("CPU_THREADS", str(os.cpu_count() or 4)))
-            logger.info(f"Loading GGUF '{want_type}' with {threads} threads, n_batch=512 from {path}...")
+            threads = int(os.getenv("CPU_THREADS", str(min(8, os.cpu_count() or 4))))
+            logger.info(f"Loading GGUF '{want_type}' with {threads} threads, n_batch=128 from {path}...")
             self.current_model = Llama(
                 model_path=path,
                 n_ctx=4096,
                 n_threads=threads,
-                n_batch=512,
+                n_batch=128,
                 verbose=False
             )
             self.current_type = want_type
@@ -150,8 +150,8 @@ class ModelManager:
                     self.current_type = None
                     gc.collect()
                 path = self._get_path(model_type)
-                threads = int(os.getenv("CPU_THREADS", str(os.cpu_count() or 4)))
-                self.current_model = Llama(model_path=path, n_ctx=4096, n_threads=threads, n_batch=512, verbose=False)
+                threads = int(os.getenv("CPU_THREADS", str(min(8, os.cpu_count() or 4))))
+                self.current_model = Llama(model_path=path, n_ctx=4096, n_threads=threads, n_batch=128, verbose=False)
                 self.current_type = model_type
                 return self.current_model
         except Exception:
@@ -159,17 +159,27 @@ class ModelManager:
         return asyncio.run(self.get_model(model_type))
 
     def generate(self, prompt: str, model_type: str = "normal", max_tokens: int = 300, **kwargs) -> str:
-        """Helper to generate text directly."""
+        """Helper to generate text directly without nested ChatML injection."""
         m = self.load_model(model_type)
-        out = m.create_chat_completion(
-            messages=[
-                {"role": "system", "content": "You are Somi, an elite AI Co-Founder."},
-                {"role": "user", "content": prompt}
-            ],
-            max_tokens=max_tokens,
-            temperature=kwargs.get("temperature", 0.7)
-        )
-        return out["choices"][0]["message"]["content"]
+        if "<|im_start|>" in prompt:
+            # Already formatted ChatML: invoke completion directly with stops
+            out = m(
+                prompt,
+                max_tokens=max_tokens,
+                temperature=kwargs.get("temperature", 0.7),
+                stop=["<|im_end|>", "<|endoftext|>"]
+            )
+            return out["choices"][0]["text"].strip()
+        else:
+            out = m.create_chat_completion(
+                messages=[
+                    {"role": "system", "content": "You are Somi, an elite AI Co-Founder."},
+                    {"role": "user", "content": prompt}
+                ],
+                max_tokens=max_tokens,
+                temperature=kwargs.get("temperature", 0.7)
+            )
+            return out["choices"][0]["message"]["content"].strip()
 
 
 model_manager = ModelManager()

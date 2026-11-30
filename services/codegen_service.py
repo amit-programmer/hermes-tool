@@ -100,14 +100,14 @@ async def generate_code(req, request_id, model_manager):
                 logger.warning(f'request_id={request_id} timeout attempt={attempt}')
                 if attempt == 1:
                     data = {
-                        'code': '# Timeout: chhota prompt bhejo ya dobara try karo.',
+                        'code': f'# Model timeout ho gaya (request_id={request_id}). Dobara try karo, chhota prompt bhejo.',
                         'language': lang,
                         'guardrail_issues': ['timeout']
                     }
             except Exception as e:
                 logger.exception(f'request_id={request_id} model_fail {e}')
                 data = {
-                    'code': '# Fallback: Kuch gadbad, dobara try karo.',
+                    'code': f'# Model execution error (request_id={request_id}): {str(e)}. Dobara try karo.',
                     'language': lang,
                     'guardrail_issues': ['fallback']
                 }

@@ -155,7 +155,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s - %(message)s"
 )
-logger = logging.getLogger("HermesLocalServer")
+logger = logging.getLogger("SomiGateway")
 
 # --- Top-Level ZeroGPU Startup Inspector Function ---
 @spaces.GPU
@@ -328,14 +328,16 @@ def generate_on_gpu_heavy(prompt_text: str, max_tokens: int = 500) -> str:
     if not HAS_LLAMA_CPP:
         return generate_on_cpu(prompt_text, "coding", max_tokens=max_tokens)
 
+    threads = min(8, os.cpu_count() or 4)
     gpu_model = Llama(
         model_path=coder_path,
-        n_ctx=8192,
+        n_ctx=4096,
         n_gpu_layers=-1,
-        n_threads=4,
+        n_threads=threads,
+        n_batch=128,
         verbose=False
     )
-    result = gpu_model(prompt_text, max_tokens=max_tokens)
+    result = gpu_model(prompt_text, max_tokens=max_tokens, stop=["<|im_end|>", "<|endoftext|>"])
     return result["choices"][0]["text"].strip()
 
 def stream_on_cpu(prompt_text: str, model_type: str = "normal", max_tokens: int = 300):
@@ -352,7 +354,7 @@ def stream_on_cpu(prompt_text: str, model_type: str = "normal", max_tokens: int 
 @app.on_event("startup")
 async def startup_event():
     """Fast server startup in Lazy-Loading mode (ZeroGPU compliant: model loads on first message inside @spaces.GPU)."""
-    logger.info("Hermes-3 8B Local API Server initialized in Lazy-Loading mode (ZeroGPU compliant).")
+    logger.info("Somi Multi-Model Gateway initialized in Lazy-Loading mode (ZeroGPU compliant).")
     if HF_TOKEN:
         try:
             import huggingface_hub
@@ -487,6 +489,9 @@ async def handle_chat(message: str, max_tokens: int = 300) -> str:
                 target_type = str(route)
                 logger.info(f"Routing request to CPU GGUF ({target_type})...")
                 ans = await loop.run_in_executor(None, generate_on_cpu, prompt, target_type, max_tokens)
+        except Exception as gen_err:
+            logger.exception(f"Generation error: {gen_err}")
+            ans = f"Model timeout / error ho gaya ({type(gen_err).__name__}: {str(gen_err)}). Dobara try karo ya chhota prompt bhejo."
         finally:
             try:
                 request_queue.get_nowait()
@@ -502,9 +507,11 @@ async def handle_chat(message: str, max_tokens: int = 300) -> str:
             future.set_result(ans)
         return ans
     except Exception as exc:
+        logger.exception(f"Pipeline error: {exc}")
+        ans = f"Model timeout / error ho gaya ({type(exc).__name__}: {str(exc)}). Dobara try karo ya chhota prompt bhejo."
         if not future.done():
-            future.set_exception(exc)
-        raise exc
+            future.set_result(ans)
+        return ans
     finally:
         _inflight.pop(cache_key, None)
 
@@ -1803,7 +1810,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>Somi • AI Co-Founder | Hermes-3 8B Architecture</title>
+  <title>Somi • AI Co-Founder</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -2848,7 +2855,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
         <div class="profile-avatar">⚡</div>
         <div class="profile-info">
           <div class="profile-name">Somi • AI Co-Founder</div>
-          <div class="profile-badge">Hermes-3 8B • A100</div>
+          <div class="profile-badge">Somi • Multi-Model Engine</div>
         </div>
       </div>
     </aside>
@@ -3425,7 +3432,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
         });
 
         const payload = {
-          model: "NousResearch/Hermes-3-Llama-3.1-8B",
+          model: "Qwen/Qwen2.5-Coder-3B-Instruct",
           session_id: currentSessionId,
           messages: apiMessages,
           temperature: 0.7,
@@ -3605,7 +3612,7 @@ async def root_view(request: Request):
     if "application/json" in accept and "text/html" not in accept:
         return JSONResponse({
             "status": "online",
-            "service": "Hermes-3 8B Local Server",
+            "service": "Somi Multi-Model Gateway",
             "model": MODEL_ID,
             "backend": "ZeroGPU Nvidia A100",
             "endpoints": {
