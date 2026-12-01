@@ -4,6 +4,7 @@ sys.path.insert(0, '.')
 from services.guardrails import check_code, mask_sensitive
 from services.codegen_service import _validate
 from services.frontend_guard import check_frontend_ai_look
+from services.fast_config import FAST_SETTINGS, should_swap
 
 def test_validation_empty():
     err = _validate({'prompt': '', 'language': 'python'})
@@ -40,6 +41,16 @@ def test_frontend_guard_buzzword():
     issues = check_frontend_ai_look('<h1>AI-Powered Revolutionize Tool</h1>')
     assert any('AI buzzword' in i for i in issues)
 
+def test_fast_config():
+    assert FAST_SETTINGS['single_model'] == 'coding'
+    assert FAST_SETTINGS['max_tokens_chat'] == 512
+    assert FAST_SETTINGS['history_limit'] == 4
+    assert FAST_SETTINGS['doc_max_chars'] == 3000
+    assert should_swap('coding', 'normal') is False
+    assert should_swap('coding', 'logic') is False
+    assert should_swap('normal', 'normal') is False
+    assert should_swap('normal', 'coding') is True
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -49,4 +60,5 @@ if __name__ == '__main__':
     test_mask()
     test_frontend_guard_gradient()
     test_frontend_guard_buzzword()
+    test_fast_config()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

@@ -109,6 +109,7 @@ from big_file_handler import process_big_file, extract_chunks
 from router import identify_message, is_greeting
 import model_manager
 from services.codegen_service import generate_code
+from services.fast_config import FAST_SETTINGS
 import psutil
 
 class LazyQueue:
@@ -401,17 +402,19 @@ async def list_models():
 
 @app.api_route("/v1/warmup", methods=["GET", "POST"])
 async def warmup_endpoint():
-    """Warms up local generation weights and pre-allocates GGUF cache."""
+    """Warms up local generation weights and pre-allocates single GGUF cache."""
     start = time.time()
     try:
-        dummy = generate_on_cpu("<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n", "normal", 2)
+        warm_model = FAST_SETTINGS.get("single_model", "coding")
+        dummy = generate_on_cpu("<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n", warm_model, 2)
         latency = (time.time() - start) * 1000.0
         return {
             "status": "warm",
             "latency_ms": round(latency, 2),
             "model": MODEL_ID,
+            "active_model_type": warm_model,
             "backend": "GGUF CPU Engine",
-            "message": "Local GGUF model is loaded and ready for inference."
+            "message": f"Local GGUF model ({warm_model}) is loaded and ready for inference."
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
@@ -475,20 +478,21 @@ async def handle_chat(message: str, max_tokens: int = 300) -> str:
         await request_queue.put(1)
 
         try:
+            effective_max = min(max_tokens or FAST_SETTINGS["max_tokens_chat"], FAST_SETTINGS["max_tokens_chat"])
             prompt = f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
 
-            # 5. Route to ZeroGPU or single active GGUF model
+            # 5. Route to ZeroGPU or single active GGUF model (Fast Mode: single_model prevents swapping)
             if route == "heavy":
                 try:
                     logger.info("Routing heavy request to ZeroGPU Qwen Coder...")
-                    ans = await generate_on_zerogpu(prompt, max_tokens=max(max_tokens, 500))
+                    ans = await generate_on_zerogpu(prompt, max_tokens=max(effective_max, 500))
                 except Exception as e:
                     logger.warning(f"ZeroGPU fallback to CPU coding: {e}")
-                    ans = await loop.run_in_executor(None, generate_on_cpu, prompt, "coding", max_tokens)
+                    ans = await loop.run_in_executor(None, generate_on_cpu, prompt, "coding", effective_max)
             else:
-                target_type = str(route)
-                logger.info(f"Routing request to CPU GGUF ({target_type})...")
-                ans = await loop.run_in_executor(None, generate_on_cpu, prompt, target_type, max_tokens)
+                target_type = FAST_SETTINGS.get("single_model", str(route)) if str(route) in ("normal", "logic", "coding") else str(route)
+                logger.info(f"Routing request to CPU GGUF ({target_type}, route={route})...")
+                ans = await loop.run_in_executor(None, generate_on_cpu, prompt, target_type, effective_max)
         except Exception as gen_err:
             logger.exception(f"Generation error: {gen_err}")
             ans = f"Model timeout / error ho gaya ({type(gen_err).__name__}: {str(gen_err)}). Dobara try karo ya chhota prompt bhejo."
@@ -1696,6 +1700,9 @@ async def chat_upload_and_complete(
         # 3. Extraction & Big File Handling
         extracted = extract_content_from_file(filename, content_bytes)
         file_context = extracted.get("extracted_text", "")
+        doc_cap = int(FAST_SETTINGS.get("doc_max_chars", 3000))
+        if len(file_context) > doc_cap:
+            file_context = file_context[:doc_cap] + "\n\n[... Truncated to FAST_MODE doc_max_chars ...]"
 
         # Session Short-Term Working Memory persistence
         target_session_id = (session_id or "").strip() or f"sess_{uuid.uuid4().hex[:12]}"
@@ -1712,10 +1719,12 @@ async def chat_upload_and_complete(
         # Check if file has many chunks (> 5 chunks)
         clean_ext = ext.lstrip(".").lower()
         chunks = extract_chunks(temp_path, clean_ext)
+        fast_model_type = FAST_SETTINGS.get("single_model", "coding")
+        fast_max_tokens = min(max_tokens or FAST_SETTINGS["max_tokens_chat"], FAST_SETTINGS["max_tokens_chat"])
         if len(chunks) > 5:
             # Use big file handler to select only relevant chunks for crisp context
             def _local_caller(p):
-                return generate_on_cpu(p, "logical", max_tokens=max_tokens or 300)
+                return generate_on_cpu(p, fast_model_type, max_tokens=fast_max_tokens)
             generated = process_big_file(temp_path, clean_ext, user_prompt, model_func=_local_caller)
         else:
             combined_user_content = (
@@ -1730,8 +1739,8 @@ async def chat_upload_and_complete(
             prompt_text = construct_chatml_prompt(messages)
             generated = generate_on_cpu(
                 prompt_text=prompt_text,
-                model_type="logical",
-                max_tokens=max_tokens or 300
+                model_type=fast_model_type,
+                max_tokens=fast_max_tokens
             )
 
         sess.add_message("assistant", generated)

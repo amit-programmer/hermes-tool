@@ -18,6 +18,12 @@ from typing import List, Dict, Optional, Any
 from chat_memory import ChatMemory, ChatMessage, estimate_tokens
 from pinned_docs import PinnedDocs, PinnedDocRef
 
+try:
+    from services.fast_config import FAST_SETTINGS
+    DEFAULT_HISTORY_LIMIT = int(FAST_SETTINGS.get("history_limit", 4))
+except Exception:
+    DEFAULT_HISTORY_LIMIT = 4
+
 logger = logging.getLogger("HermesMemoryStore")
 
 # Type aliases for 100% backward compatibility
@@ -265,6 +271,6 @@ class SessionMemoryStore:
             threading.Thread(target=self.cleanup_expired, daemon=True).start()
 
 
-# Global Singleton Instance
-session_memory_store = SessionMemoryStore()
+# Global Singleton Instance (Fast Mode: 4-turn rolling history)
+session_memory_store = SessionMemoryStore(default_max_turns=DEFAULT_HISTORY_LIMIT)
 

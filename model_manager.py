@@ -13,6 +13,15 @@ import asyncio
 import logging
 from huggingface_hub import hf_hub_download
 
+try:
+    from services.fast_config import FAST_SETTINGS, should_swap
+except Exception:
+    FAST_SETTINGS = {"single_model": "coding", "n_threads": 8, "n_batch": 128, "n_ctx": 4096}
+    def should_swap(current, want):
+        if current == "coding":
+            return False
+        return current != want
+
 logger = logging.getLogger("model_manager")
 
 # Models Directory: /data/models for persistent Space storage, else local fallback
@@ -86,77 +95,69 @@ class ModelManager:
     def get_model_path(self, model_type: str) -> str:
         return self._get_path(model_type)
 
-    async def get_model(self, want_type: str):
-        want_type = want_type.lower()
-        if want_type in ("logical", "reasoning"):
-            want_type = "logic"
+    def _resolve_want_type(self, want_type: str) -> str:
+        want = (want_type or "normal").lower()
+        if want in ("logical", "reasoning"):
+            want = "logic"
+        # Fast Mode: use single_model ('coding') for normal/logic so no swap happens
+        if FAST_SETTINGS.get("single_model") == "coding" and want in ("normal", "logic"):
+            return "coding"
+        return want
 
-        # 1. HYSTERESIS: Coder 3B loaded hai toh Normal/Logic ke liye swap mat karo
+    def _load_sync(self, want_type: str):
+        """Loads target GGUF model synchronously using fast_config parameters."""
+        want = self._resolve_want_type(want_type)
+        if self.current_model is not None and not should_swap(self.current_type, want):
+            return self.current_model
+        if not HAS_LLAMA_CPP:
+            raise RuntimeError("llama-cpp-python is not installed. Please check requirements.")
+
         if self.current_model is not None:
-            if self.current_type == "coding" and want_type in ["normal", "logic"]:
-                return self.current_model
-            if self.current_type == want_type:
-                return self.current_model
+            logger.info(f"Unloading '{self.current_type}' from RAM to load '{want}'...")
+            del self.current_model
+            self.current_model = None
+            self.current_type = None
+            gc.collect()
+
+        path = self._get_path(want)
+        threads = int(os.getenv("CPU_THREADS", str(min(FAST_SETTINGS["n_threads"], os.cpu_count() or 4))))
+        n_batch = int(FAST_SETTINGS.get("n_batch", 128))
+        n_ctx = int(FAST_SETTINGS.get("n_ctx", 4096))
+        logger.info(f"Loading GGUF '{want}' with {threads} threads, n_batch={n_batch}, n_ctx={n_ctx} from {path}...")
+        self.current_model = Llama(
+            model_path=path,
+            n_ctx=n_ctx,
+            n_threads=threads,
+            n_batch=n_batch,
+            verbose=False
+        )
+        self.current_type = want
+        logger.info(f"Model '{want}' successfully active in RAM.")
+        return self.current_model
+
+    async def get_model(self, want_type: str):
+        want = self._resolve_want_type(want_type)
+
+        # 1. Fast check without acquiring lock
+        if self.current_model is not None and not should_swap(self.current_type, want):
+            return self.current_model
 
         # 2. Acquire lock so 2 concurrent requests don't load models at the same time
         async with self.lock:
-            # Re-check under lock
-            if self.current_model is not None:
-                if self.current_type == "coding" and want_type in ["normal", "logic"]:
-                    return self.current_model
-                if self.current_type == want_type:
-                    return self.current_model
-
-            if not HAS_LLAMA_CPP:
-                raise RuntimeError("llama-cpp-python is not installed. Please check requirements.")
-
-            # Unload previous model from RAM
-            if self.current_model is not None:
-                logger.info(f"Unloading '{self.current_type}' from RAM to load '{want_type}'...")
-                del self.current_model
-                self.current_model = None
-                self.current_type = None
-                gc.collect()
-
-            path = self._get_path(want_type)
-            threads = int(os.getenv("CPU_THREADS", str(min(8, os.cpu_count() or 4))))
-            logger.info(f"Loading GGUF '{want_type}' with {threads} threads, n_batch=128 from {path}...")
-            self.current_model = Llama(
-                model_path=path,
-                n_ctx=4096,
-                n_threads=threads,
-                n_batch=128,
-                verbose=False
-            )
-            self.current_type = want_type
-            logger.info(f"Model '{want_type}' successfully active in RAM.")
-            return self.current_model
+            return self._load_sync(want)
 
     def load_model(self, model_type: str):
         """Synchronous wrapper for legacy code."""
-        # Check if running in async event loop
+        want = self._resolve_want_type(model_type)
+        if self.current_model is not None and not should_swap(self.current_type, want):
+            return self.current_model
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
-                # Already in running loop, use synchronous path
-                if self.current_model is not None:
-                    if self.current_type == "coding" and model_type in ["normal", "logic"]:
-                        return self.current_model
-                    if self.current_type == model_type:
-                        return self.current_model
-                if self.current_model is not None:
-                    del self.current_model
-                    self.current_model = None
-                    self.current_type = None
-                    gc.collect()
-                path = self._get_path(model_type)
-                threads = int(os.getenv("CPU_THREADS", str(min(8, os.cpu_count() or 4))))
-                self.current_model = Llama(model_path=path, n_ctx=4096, n_threads=threads, n_batch=128, verbose=False)
-                self.current_type = model_type
-                return self.current_model
+                return self._load_sync(want)
         except Exception:
             pass
-        return asyncio.run(self.get_model(model_type))
+        return asyncio.run(self.get_model(want))
 
     def generate(self, prompt: str, model_type: str = "normal", max_tokens: int = 300, **kwargs) -> str:
         """Helper to generate text directly without nested ChatML injection."""

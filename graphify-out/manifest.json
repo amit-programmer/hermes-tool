@@ -1,8 +1,8 @@
 {
   "app.py": {
-    "mtime": 1796057750.2798471,
-    "seen": 1796057845.1374578,
-    "ast_hash": "ef3ce52e084ca4e4db389db9bd9dc5bd",
+    "mtime": 1796141599.5874777,
+    "seen": 1796141798.4383602,
+    "ast_hash": "83097aeab52f3c273eade3bd99dab6bb",
     "semantic_hash": ""
   },
   "big_file_handler.py": {
@@ -24,9 +24,9 @@
     "semantic_hash": ""
   },
   "model_manager.py": {
-    "mtime": 1796057503.9404676,
-    "seen": 1796057845.1374578,
-    "ast_hash": "c8f45e1654c31deb18e03966d8001bcb",
+    "mtime": 1796141519.8068914,
+    "seen": 1796141798.4383602,
+    "ast_hash": "d74fc23d6f26feaf4ef00b09b85aa7fd",
     "semantic_hash": ""
   },
   "rag_processing.py": {
@@ -48,9 +48,9 @@
     "semantic_hash": ""
   },
   "session_memory.py": {
-    "mtime": 1795619965.1309803,
-    "seen": 1795620129.0239947,
-    "ast_hash": "d3beb07abaf4f81fdb43aed235b6a5af",
+    "mtime": 1796141545.2098186,
+    "seen": 1796141798.4383602,
+    "ast_hash": "bd26207732bd9d546494d49f0da8872d",
     "semantic_hash": ""
   },
   "packages.txt": {
@@ -102,9 +102,9 @@
     "semantic_hash": ""
   },
   "services/codegen_service.py": {
-    "mtime": 1796057779.9012544,
-    "seen": 1796057845.1374578,
-    "ast_hash": "c97133bf83cc197a9163aa0662c8a27e",
+    "mtime": 1796141528.0437686,
+    "seen": 1796141798.4383602,
+    "ast_hash": "c6f971918c07ddc6228cc414ecafec80",
     "semantic_hash": ""
   },
   "services/frontend_guard.py": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "tests/test_codegen.py": {
-    "mtime": 1795968760.793413,
-    "seen": 1795969533.283942,
-    "ast_hash": "c09ad0637415f88ab49e0637def1502c",
+    "mtime": 1796141644.5908492,
+    "seen": 1796141798.4383602,
+    "ast_hash": "d6d803ad306f4eaaf0dbd289923cfea9",
     "semantic_hash": ""
   },
   "tests/test_codegen_service.py": {
@@ -171,6 +171,24 @@
     "mtime": 1795965384.54883,
     "seen": 1795969533.283942,
     "ast_hash": "ff6fbc2f5587fbf2bd96382aa4825571",
+    "semantic_hash": ""
+  },
+  "keep_alive.py": {
+    "mtime": 1796141359.7139277,
+    "seen": 1796141798.4383602,
+    "ast_hash": "519bf59a0cfe5de87199684bbafac31c",
+    "semantic_hash": ""
+  },
+  "services/fast_config.py": {
+    "mtime": 1796141378.7171092,
+    "seen": 1796141798.4383602,
+    "ast_hash": "8198b493b9466b22a7cab0b1028789b6",
+    "semantic_hash": ""
+  },
+  "FAST_MODE.md": {
+    "mtime": 1796141388.4458714,
+    "seen": 1796141798.4383602,
+    "ast_hash": "71fdaf8b58308ae477bc5445a009e021",
     "semantic_hash": ""
   }
 }

@@ -4,6 +4,7 @@ import asyncio
 import logging
 from pathlib import Path
 from services.guardrails import check_code
+from services.fast_config import FAST_SETTINGS
 
 logger = logging.getLogger('somi.codegen')
 _cache = {}
@@ -87,8 +88,8 @@ async def generate_code(req, request_id, model_manager):
                 out = await asyncio.to_thread(
                     model.create_chat_completion,
                     messages=messages,
-                    max_tokens=1024,
-                    temperature=0.2
+                    max_tokens=FAST_SETTINGS["max_tokens_code"],
+                    temperature=FAST_SETTINGS["temperature"]
                 )
                 raw = out['choices'][0]['message']['content']
                 issues = check_code(raw)
