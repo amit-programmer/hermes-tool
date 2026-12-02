@@ -18,4 +18,5 @@ psutil
 sumy
 sentence-transformers
 huggingface_hub
+httpx>=0.27.0
 pytest>=8.0.0

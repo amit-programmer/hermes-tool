@@ -108,8 +108,12 @@ from cache_manager import get_from_cache, save_to_cache
 from big_file_handler import process_big_file, extract_chunks
 from router import identify_message, is_greeting
 import model_manager
+from contextlib import asynccontextmanager
 from services.codegen_service import generate_code
 from services.fast_config import FAST_SETTINGS
+from services.fast_inference import generate_fast
+from services.security_middleware import is_blocked
+from services.auto_ping import keep_alive_loop
 import psutil
 
 class LazyQueue:
@@ -215,12 +219,45 @@ DEFAULT_SYSTEM_PROMPT = get_default_system_prompt()
 MAX_CONTEXT_BUDGET = 8192
 model_load_error = None
 
-# --- FastAPI App Initialization ---
+# --- FastAPI App Initialization with Lifespan & Bot-Blocking Middleware ---
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup & shutdown lifecycle: HF auth, lazy-loading init, and background auto-ping."""
+    logger.info("Somi Multi-Model Gateway initialized in Lazy-Loading / Fast Inference V2 mode.")
+    if HF_TOKEN:
+        try:
+            import huggingface_hub
+            huggingface_hub.login(token=HF_TOKEN, add_to_git_credential=False)
+            logger.info("Successfully authenticated with Hugging Face Hub using HF_TOKEN.")
+        except Exception as e:
+            logger.warning(f"HF Hub login note: {e}")
+
+    ping_task = asyncio.create_task(keep_alive_loop())
+    try:
+        yield
+    finally:
+        ping_task.cancel()
+        try:
+            await ping_task
+        except asyncio.CancelledError:
+            pass
+
 app = FastAPI(
     title="Somi Multi-Model AI Gateway",
-    description="Hybrid CPU GGUF & ZeroGPU accelerated AI co-founder running Qwen Coder, DeepSeek R1 & Qwen 1.5B.",
-    version="3.0.0"
+    description="Hybrid Fast Inference V2, CPU GGUF & ZeroGPU accelerated AI co-founder.",
+    version="3.1.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    lifespan=lifespan,
 )
+
+@app.middleware("http")
+async def block_scan(request: Request, call_next):
+    """Immediately block secret scanner & path traversal probes (.env, .git, secrets.toml, ..)."""
+    if is_blocked(request.url.path) or is_blocked(request.url.query):
+        return JSONResponse({"ok": False}, status_code=404)
+    return await call_next(request)
 
 # Enable CORS for external bot & web access
 app.add_middleware(
@@ -352,18 +389,6 @@ def stream_on_cpu(prompt_text: str, model_type: str = "normal", max_tokens: int 
 
 # --- API Routes ---
 
-@app.on_event("startup")
-async def startup_event():
-    """Fast server startup in Lazy-Loading mode (ZeroGPU compliant: model loads on first message inside @spaces.GPU)."""
-    logger.info("Somi Multi-Model Gateway initialized in Lazy-Loading mode (ZeroGPU compliant).")
-    if HF_TOKEN:
-        try:
-            import huggingface_hub
-            huggingface_hub.login(token=HF_TOKEN, add_to_git_credential=False)
-            logger.info("Successfully authenticated with Hugging Face Hub using HF_TOKEN.")
-        except Exception as e:
-            logger.warning(f"HF Hub login note: {e}")
-
 @app.get("/health")
 async def health_check():
     """Uptime, CPU/RAM, Queue, and Model status check (CPU safe: does not trigger early CUDA initialization)."""
@@ -371,7 +396,7 @@ async def health_check():
     vm = psutil.virtual_memory()
     cpu_p = psutil.cpu_percent(interval=None)
     active_cpu_model = model_manager.manager.current_model_type if hasattr(model_manager, "manager") else None
-    device_name = str(model.device) if model is not None else "lazy_unloaded"
+    device_name = "cpu_gguf_active" if active_cpu_model else "hf_api_ready_lazy_gguf"
 
     return {
         "status": "healthy",
@@ -400,9 +425,8 @@ async def list_models():
         ]
     }
 
-@app.api_route("/v1/warmup", methods=["GET", "POST"])
-async def warmup_endpoint():
-    """Warms up local generation weights and pre-allocates single GGUF cache."""
+async def _run_warmup():
+    """Shared handler to warm up local generation weights and pre-allocate single GGUF cache."""
     start = time.time()
     try:
         warm_model = FAST_SETTINGS.get("single_model", "coding")
@@ -418,6 +442,14 @@ async def warmup_endpoint():
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
+
+@app.get("/v1/warmup")
+async def warmup_get():
+    return await _run_warmup()
+
+@app.post("/v1/warmup")
+async def warmup_post():
+    return await _run_warmup()
 
 # --- Unified Chat Pipeline (In-Flight Promise, DiskCache, Hysteresis Routing) ---
 
@@ -472,16 +504,25 @@ async def handle_chat(message: str, max_tokens: int = 300) -> str:
     _inflight[cache_key] = future
 
     try:
-        # Enforce concurrency queue limit (max 10)
+        effective_max = min(max_tokens or FAST_SETTINGS["max_tokens_chat"], FAST_SETTINGS["max_tokens_chat"])
+        prompt = f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
+
+        # 5A. Fast Inference V2 (HF API - 3-5s, no download, no CPU queue)
+        fast_res = await generate_fast(prompt, max_tokens=effective_max, request_id=cache_key[:8])
+        if fast_res.get("ok") and fast_res.get("text"):
+            ans = sanitize_assistant_output(fast_res["text"])
+            if ans:
+                cache_manager.set(msg, ans)
+                if not future.done():
+                    future.set_result(ans)
+                return ans
+
+        # 5B. Fallback to ZeroGPU or CPU GGUF (bounded by concurrency queue)
         if request_queue.full():
             raise HTTPException(status_code=429, detail="Line full hai, 5 second baad try karo.")
         await request_queue.put(1)
 
         try:
-            effective_max = min(max_tokens or FAST_SETTINGS["max_tokens_chat"], FAST_SETTINGS["max_tokens_chat"])
-            prompt = f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
-
-            # 5. Route to ZeroGPU or single active GGUF model (Fast Mode: single_model prevents swapping)
             if route == "heavy":
                 try:
                     logger.info("Routing heavy request to ZeroGPU Qwen Coder...")
@@ -1653,12 +1694,6 @@ async def chat_upload_and_complete(
     Convenience multipart endpoint to upload a file + question together in one request.
     Protected by security check, cache lookup, and big-file chunking.
     """
-    if model is None:
-        try:
-            load_local_model()
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Model is not loaded: {str(e)}")
-
     content_bytes = await file.read()
     filename = file.filename or "file"
     user_prompt = (prompt or "Please analyze and summarize this attached file.").strip()
