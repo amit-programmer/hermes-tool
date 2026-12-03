@@ -1,23 +1,23 @@
-# FAST CONFIG - Isko model_manager / app.py me use karo, koi problem nahi hogi
-# Ek model, chhota context, chhota output = fast
+# FAST CONFIG V3 - CPU Only Optimized (n_ctx=2048 matches Granite train ctx, n_batch=512)
 
 FAST_SETTINGS = {
-    "single_model": "coding",  # coding hi sab karega, normal pe swap nahi
+    "single_model": "coding",  # Granite 3B coding model only, zero swap
+    "cpu_only": True,  # Bypass HF Router 402 delay on coding queries
     "n_threads": 8,
-    "n_batch": 128,
-    "n_ctx": 4096,
-    "max_tokens_chat": 256,  # Fast Mode V2: 256 tokens = 2x fast
-    "max_tokens_code": 128,  # Granite Coding-Only: 128 tokens max for fast CPU codegen
-    "history_limit": 4,  # pehle 12 tha, ab 4 = prompt chhota
-    "doc_max_chars": 3000,  # pehle 20000+ tha, ab 3000 = prompt chhota
-    "temperature": 0.2,  # code ke liye low temp = kam tokens, fast
+    "n_batch": 512,  # Faster prompt eval on CPU (was 128)
+    "n_ctx": 2048,  # Matches granite-3b-code n_ctx_train=2048 (was 4096)
+    "max_tokens_chat": 128,
+    "max_tokens_code": 128,
+    "history_limit": 2,  # Compact 2-turn history (max 600 chars)
+    "doc_max_chars": 1200,  # Compact doc context (was 3000)
+    "temperature": 0.2,
 }
 
 
 def should_swap(current: str | None, want: str) -> bool:
-    """Router fix: Agar coding loaded hai toh normal/logic ke liye bhi coding hi use karo."""
+    """Router fix: Agar coding loaded hai toh swap mat karo."""
     if current == "coding":
-        return False  # Coder sab kar lega, swap mat karo
+        return False
     if current == want:
         return False
     return True

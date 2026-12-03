@@ -1,5 +1,5 @@
 {
-  "0": "generate_on_cpu",
+  "0": "generate_on_gpu_heavy",
   "1": "app.py",
   "2": "big_file_handler.py",
   "3": "⚡ Hermes-3 8B Standalone AI Server & Somi Co-Founder Engine",
@@ -28,11 +28,13 @@
   "26": "format_dataframe_to_markdown",
   "27": "HfFolder",
   "28": "ChatMessage",
-  "29": "session_memory.py",
+  "29": "ChatMemory",
   "30": ".touch",
   "31": "CODING MODEL ONLY - granite-3b-code-instruct Setup - Sirf Coding, Bas Ye Chahiye",
   "32": "SessionState",
   "33": "FAST WORK GUIDE - 227s se 5-10s kaise kare (Bina Problem)",
   "34": "os",
+  "35": "CPU ONLY FAST FIX - 326s -> 40-60s (CPU Limit & Exact Fixes)",
+  "36": "security_check.py",
   "38": "delete_session_memory"
 }

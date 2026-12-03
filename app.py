@@ -114,7 +114,13 @@ from services.fast_config import FAST_SETTINGS
 from services.fast_inference import generate_fast
 from services.security_middleware import is_blocked
 from services.auto_ping import keep_alive_loop
-from services.coding_model_only import get_coding_model, generate_code as generate_coding_only, is_coding
+from services.coding_model_cpu_only_v3 import (
+    get_coding_model,
+    get_coding_model_cpu,
+    generate_code as generate_coding_only,
+    stream_code_cpu,
+    is_coding,
+)
 import psutil
 
 class LazyQueue:
@@ -370,10 +376,10 @@ def generate_on_gpu_heavy(prompt_text: str, max_tokens: int = 500) -> str:
     threads = min(8, os.cpu_count() or 4)
     gpu_model = Llama(
         model_path=coder_path,
-        n_ctx=4096,
+        n_ctx=2048,
         n_gpu_layers=-1,
         n_threads=threads,
-        n_batch=128,
+        n_batch=512,
         verbose=False
     )
     result = gpu_model(prompt_text, max_tokens=max_tokens, stop=["<|im_end|>", "<|endoftext|>"])
@@ -430,16 +436,17 @@ async def _run_warmup():
     """Shared handler to warm up Granite coding model weights into RAM."""
     start = time.time()
     try:
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, get_coding_model)
+        await get_coding_model_cpu()
         latency = (time.time() - start) * 1000.0
         return {
             "status": "warm",
             "latency_ms": round(latency, 2),
             "model": "SanctumAI/granite-3b-code-instruct-GGUF",
             "active_model_type": "coding",
-            "backend": "Granite-3B-Code GGUF CPU Engine",
-            "message": "Granite 3B coding model is loaded and ready for inference."
+            "n_ctx": 2048,
+            "n_batch": 512,
+            "backend": "Granite-3B-Code GGUF CPU Engine V3",
+            "message": "Granite 3B coding model V3 (n_ctx=2048, n_batch=512) is loaded and ready."
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
@@ -461,14 +468,14 @@ async def generate_on_zerogpu(prompt_text: str, max_tokens: int = 500) -> str:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, generate_on_gpu_heavy, prompt_text, max_tokens)
 
-async def handle_chat(message: str, max_tokens: int = 300) -> str:
+async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "", doc_text: str = "") -> str:
     """
-    Unified Central Brain Pipeline:
+    Unified Central Brain Pipeline (CPU-Only V3):
     1. Greeting? -> <1ms Template
     2. Identity? -> <1ms Template (Somi AI Co-Founder)
     3. Cache? -> <5ms DiskCache (pure MD5 key, zero session/timestamp)
     4. Promise? -> If same prompt is currently generating, await that future
-    5. Router -> heavy (ZeroGPU) / coding / logic / normal (GGUF CPU with hysteresis)
+    5. Coding-Only Gate -> Casual chat returns <1ms template; Coding bypasses 402 Router -> Granite CPU V3 (n_ctx=2048, n_batch=512)
     6. Cache save & resolve promise
     """
     msg = (message or "").strip()
@@ -505,18 +512,19 @@ async def handle_chat(message: str, max_tokens: int = 300) -> str:
     _inflight[cache_key] = future
 
     try:
-        effective_max = min(max_tokens or FAST_SETTINGS["max_tokens_chat"], FAST_SETTINGS["max_tokens_chat"])
-        prompt = f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
+        effective_max = min(max_tokens or FAST_SETTINGS["max_tokens_code"], FAST_SETTINGS["max_tokens_code"])
 
-        # 5A. Fast Inference V2 (HF API - 3-5s, no download, no CPU queue)
-        fast_res = await generate_fast(prompt, max_tokens=effective_max, request_id=cache_key[:8])
-        if fast_res.get("ok") and fast_res.get("text"):
-            ans = sanitize_assistant_output(fast_res["text"])
-            if ans:
-                cache_manager.set(msg, ans)
-                if not future.done():
-                    future.set_result(ans)
-                return ans
+        # 5A. Optional HF Router only when cpu_only is explicitly False
+        if not FAST_SETTINGS.get("cpu_only", True):
+            prompt = f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
+            fast_res = await generate_fast(prompt, max_tokens=effective_max, request_id=cache_key[:8])
+            if fast_res.get("ok") and fast_res.get("text"):
+                ans = sanitize_assistant_output(fast_res["text"])
+                if ans:
+                    cache_manager.set(msg, ans)
+                    if not future.done():
+                        future.set_result(ans)
+                    return ans
 
         # 5B. Coding-Only Rule: Normal chitchat par model mat chalao (<1ms template)
         if not is_coding(msg) and route == "normal":
@@ -525,26 +533,24 @@ async def handle_chat(message: str, max_tokens: int = 300) -> str:
                 future.set_result(ans)
             return ans
 
-        # 5C. Fallback to ZeroGPU or Granite-3B-Code GGUF (bounded by concurrency queue)
+        # 5C. Direct CPU Granite-3B-Code V3 (Router bypass: 0 x 402 delay, n_ctx=2048, n_batch=512)
         if request_queue.full():
             raise HTTPException(status_code=429, detail="Line full hai, 5 second baad try karo.")
         await request_queue.put(1)
-
-        def _granite_run():
-            llm = get_coding_model()
-            return generate_coding_only(llm, msg, max_tokens=min(effective_max, 128))
 
         try:
             if route == "heavy":
                 try:
                     logger.info("Routing heavy request to ZeroGPU...")
-                    ans = await generate_on_zerogpu(prompt, max_tokens=max(effective_max, 500))
+                    ans = await generate_on_zerogpu(msg, max_tokens=max(effective_max, 256))
                 except Exception as e:
-                    logger.warning(f"ZeroGPU fallback to Granite coding CPU: {e}")
-                    ans = await loop.run_in_executor(None, _granite_run)
+                    logger.warning(f"ZeroGPU fallback to Granite coding CPU V3: {e}")
+                    llm = await get_coding_model_cpu()
+                    ans = await asyncio.to_thread(generate_coding_only, llm, msg, effective_max, history_text, doc_text)
             else:
-                logger.info(f"Routing coding request to Granite-3B-Code CPU (route={route})...")
-                ans = await loop.run_in_executor(None, _granite_run)
+                logger.info(f"Routing coding request directly to Granite CPU V3 (route={route}, max_tokens={effective_max})...")
+                llm = await get_coding_model_cpu()
+                ans = await asyncio.to_thread(generate_coding_only, llm, msg, effective_max, history_text, doc_text)
         except Exception as gen_err:
             logger.exception(f"Generation error: {gen_err}")
             ans = f"Model timeout / error ho gaya ({type(gen_err).__name__}: {str(gen_err)}). Dobara try karo ya chhota prompt bhejo."
@@ -595,22 +601,30 @@ async def chat_completions(req: ChatCompletionRequest):
     created_ts = int(time.time())
     target_model = req.model or MODEL_ID
 
-    # Session Memory recording
+    # Session Memory recording & compact history/doc extraction (max 600 / 1200 chars)
     session = None
+    doc_text = ""
     if req.session_id:
         session = session_memory_store.get_or_create(req.session_id)
         session.add_message("user", last_user_msg)
+        doc_text = (session.get_pinned_context_block() or "")[:FAST_SETTINGS.get("doc_max_chars", 1200)]
 
-    # Core execution via unified brain
-    start_t = time.time()
-    ans = await handle_chat(last_user_msg, max_tokens=req.max_tokens or 300)
-    duration = time.time() - start_t
+    hist_turns = []
+    for m in req.messages[:-1][-FAST_SETTINGS.get("history_limit", 2):]:
+        if m.content:
+            hist_turns.append(f"{m.role}:{m.content.strip()}")
+    history_text = "\n".join(hist_turns)[-600:]
+    eff_max = min(req.max_tokens or FAST_SETTINGS["max_tokens_code"], FAST_SETTINGS["max_tokens_code"])
 
-    if session and ans:
-        session.add_message("assistant", ans)
-
-    # 1. Real-time Streaming (SSE)
+    # 1. Real-time Streaming (SSE): Instant on fast-path/cache, true token-by-token on CPU coding
     if req.stream:
+        route_peek = identify_message(last_user_msg)
+        is_fast_path = (
+            route_peek in ("greeting", "identity")
+            or cache_manager.has(last_user_msg)
+            or (not is_coding(last_user_msg) and route_peek == "normal")
+        )
+
         async def event_generator():
             try:
                 initial_chunk = {
@@ -626,21 +640,66 @@ async def chat_completions(req: ChatCompletionRequest):
                 }
                 yield f"data: {json.dumps(initial_chunk)}\n\n"
 
-                words = ans.split(" ")
-                for i, word in enumerate(words):
-                    chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created_ts,
-                        "model": target_model,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {"content": (word + (" " if i < len(words) - 1 else ""))},
-                            "finish_reason": None
-                        }]
-                    }
-                    yield f"data: {json.dumps(chunk)}\n\n"
-                    await asyncio.sleep(0.005)
+                if is_fast_path:
+                    ans = await handle_chat(last_user_msg, max_tokens=eff_max, history_text=history_text, doc_text=doc_text)
+                    if session and ans:
+                        session.add_message("assistant", ans)
+                    words = ans.split(" ")
+                    for i, word in enumerate(words):
+                        chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": target_model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"content": (word + (" " if i < len(words) - 1 else ""))},
+                                "finish_reason": None
+                            }]
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                        await asyncio.sleep(0.005)
+                else:
+                    # True token-by-token CPU streaming (first token in ~2-3s)
+                    llm = await get_coding_model_cpu()
+                    token_q: asyncio.Queue = asyncio.Queue()
+                    loop = asyncio.get_running_loop()
+                    acc = []
+
+                    def _producer():
+                        try:
+                            for tok in stream_code_cpu(llm, last_user_msg, max_tokens=eff_max, history_text=history_text, doc_text=doc_text):
+                                loop.call_soon_threadsafe(token_q.put_nowait, tok)
+                        except Exception as prod_err:
+                            loop.call_soon_threadsafe(token_q.put_nowait, f"\n[Generation Error: {prod_err}]")
+                        finally:
+                            loop.call_soon_threadsafe(token_q.put_nowait, None)
+
+                    prod_future = loop.run_in_executor(None, _producer)
+                    while True:
+                        tok = await token_q.get()
+                        if tok is None:
+                            break
+                        acc.append(tok)
+                        chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": target_model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"content": tok},
+                                "finish_reason": None
+                            }]
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    await prod_future
+
+                    full_text = sanitize_assistant_output("".join(acc))
+                    if full_text:
+                        cache_manager.set(last_user_msg, full_text)
+                        if session:
+                            session.add_message("assistant", full_text)
 
                 final_chunk = {
                     "id": completion_id,
@@ -681,6 +740,14 @@ async def chat_completions(req: ChatCompletionRequest):
                 "Content-Type": "text/event-stream; charset=utf-8"
             }
         )
+
+    # 2. Non-Streaming execution via unified brain
+    start_t = time.time()
+    ans = await handle_chat(last_user_msg, max_tokens=eff_max, history_text=history_text, doc_text=doc_text)
+    duration = time.time() - start_t
+
+    if session and ans:
+        session.add_message("assistant", ans)
 
     # 2. Non-Streaming JSON Response
     prompt_tokens = max(len(last_user_msg.split()), 1)

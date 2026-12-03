@@ -1,8 +1,8 @@
 {
   "app.py": {
-    "mtime": 1796309559.1574972,
-    "seen": 1796309680.744139,
-    "ast_hash": "1e7d4238e3a97bce9a6b7f887a3540f3",
+    "mtime": 1796312513.397468,
+    "seen": 1796312871.6737664,
+    "ast_hash": "b38cfb7aba49aff835804514666f7929",
     "semantic_hash": ""
   },
   "big_file_handler.py": {
@@ -102,9 +102,9 @@
     "semantic_hash": ""
   },
   "services/codegen_service.py": {
-    "mtime": 1796222276.723675,
-    "seen": 1796223374.6998327,
-    "ast_hash": "42fa49f6c1a1c2caade82793b1429390",
+    "mtime": 1796312310.8411741,
+    "seen": 1796312871.6737664,
+    "ast_hash": "dee38a0a96686ef909ef84f3901f007b",
     "semantic_hash": ""
   },
   "services/frontend_guard.py": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "tests/test_codegen.py": {
-    "mtime": 1796309490.7590199,
-    "seen": 1796309680.744139,
-    "ast_hash": "e738054386343522ba2e76b58645552d",
+    "mtime": 1796312334.7002208,
+    "seen": 1796312871.6737664,
+    "ast_hash": "d3dc8a0f6c7ae2419b1cff749d11d95b",
     "semantic_hash": ""
   },
   "tests/test_codegen_service.py": {
@@ -180,9 +180,9 @@
     "semantic_hash": ""
   },
   "services/fast_config.py": {
-    "mtime": 1796309374.672611,
-    "seen": 1796309680.744139,
-    "ast_hash": "5c73cf5e42371222b8f003b275c4cb5f",
+    "mtime": 1796312296.2236714,
+    "seen": 1796312871.6737664,
+    "ast_hash": "70a801d9b88e5507223d62d66b334bc5",
     "semantic_hash": ""
   },
   "FAST_MODE.md": {
@@ -228,15 +228,33 @@
     "semantic_hash": ""
   },
   "services/coding_model_only.py": {
-    "mtime": 1796309269.914694,
-    "seen": 1796309680.744139,
-    "ast_hash": "d8559cf3c7ff883ab862dc1390760c6c",
+    "mtime": 1796312267.4388485,
+    "seen": 1796312871.6737664,
+    "ast_hash": "02ab045b097a0079ac11bded933cbfd3",
     "semantic_hash": ""
   },
   "CODING_MODEL_ONLY_SETUP.md": {
     "mtime": 1796309466.9917316,
     "seen": 1796309680.744139,
     "ast_hash": "5ff1d83c193e1aeba7bd026795b80e74",
+    "semantic_hash": ""
+  },
+  "HANDLE_CHAT_CPU_PATCH.py": {
+    "mtime": 1796312280.7903647,
+    "seen": 1796312871.6737664,
+    "ast_hash": "c65b97bad1183a17e77384c2044a4e18",
+    "semantic_hash": ""
+  },
+  "services/coding_model_cpu_only_v3.py": {
+    "mtime": 1796312246.4166226,
+    "seen": 1796312871.6737664,
+    "ast_hash": "d8dc4fd2cae87f2fe624ced2f5599234",
+    "semantic_hash": ""
+  },
+  "CPU_ONLY_FAST_FIX.md": {
+    "mtime": 1796312216.7183633,
+    "seen": 1796312871.6737664,
+    "ast_hash": "12a45d1eda2282272dc3c3ab2f70f1aa",
     "semantic_hash": ""
   }
 }

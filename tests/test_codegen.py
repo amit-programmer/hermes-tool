@@ -6,7 +6,7 @@ from services.codegen_service import _validate
 from services.frontend_guard import check_frontend_ai_look
 from services.fast_config import FAST_SETTINGS, should_swap
 from services.security_middleware import is_blocked
-from services.coding_model_only import MODEL_REPO, MODEL_FILE, is_coding, generate_code as granite_generate_code
+from services.coding_model_only import MODEL_REPO, MODEL_FILE, is_coding, build_cpu_prompt, generate_code as granite_generate_code, stream_code_cpu
 from services.coding_model_only import MODEL_REPO, MODEL_FILE, is_coding, generate_code as granite_generate_code
 
 def test_validation_empty():
@@ -46,9 +46,13 @@ def test_frontend_guard_buzzword():
 
 def test_fast_config():
     assert FAST_SETTINGS['single_model'] == 'coding'
-    assert FAST_SETTINGS['max_tokens_chat'] == 256
-    assert FAST_SETTINGS['history_limit'] == 4
-    assert FAST_SETTINGS['doc_max_chars'] == 3000
+    assert FAST_SETTINGS['cpu_only'] is True
+    assert FAST_SETTINGS['n_ctx'] == 2048
+    assert FAST_SETTINGS['n_batch'] == 512
+    assert FAST_SETTINGS['max_tokens_chat'] == 128
+    assert FAST_SETTINGS['max_tokens_code'] == 128
+    assert FAST_SETTINGS['history_limit'] == 2
+    assert FAST_SETTINGS['doc_max_chars'] == 1200
     assert should_swap('coding', 'normal') is False
     assert should_swap('coding', 'logic') is False
     assert should_swap('normal', 'normal') is False
@@ -68,13 +72,20 @@ def test_coding_model_only():
     assert MODEL_FILE == 'granite-3b-code-instruct.Q4_K_M.gguf'
     assert is_coding('Express me hello world API banao') is True
     assert is_coding('hi') is False
+    p = build_cpu_prompt('hello', history_text='x' * 1000, doc_text='y' * 2000)
+    assert 'Code only.' in p
+    assert len(p) < 1900
     class FakeLlama:
-        def __call__(self, prompt, max_tokens=128, temperature=0.2, stop=None):
+        def __call__(self, prompt, max_tokens=128, temperature=0.2, stop=None, stream=False):
             assert max_tokens == 128
             assert temperature == 0.2
+            if stream:
+                return iter([{'choices': [{'text': 'const '}]}, {'choices': [{'text': 'app = 1;'}]}])
             return {'choices': [{'text': 'const app = require("express")();'}]}
     out = granite_generate_code(FakeLlama(), 'Express hello world')
     assert 'express' in out
+    streamed = "".join(stream_code_cpu(FakeLlama(), 'Express hello world'))
+    assert streamed == 'const app = 1;'
 
 if __name__ == '__main__':
     test_validation_empty()

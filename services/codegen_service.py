@@ -80,21 +80,22 @@ async def generate_code(req, request_id, model_manager):
         sys_prompt = sys_prompt_path.read_text(encoding='utf-8') if sys_prompt_path.exists() else 'You are Somi.'
         full = f"{sys_prompt}\n\nRequirement:\n{prompt}\n\nLanguage:{lang}\nOutput: sirf code + kaise test kare 3 line."
 
-        # 1. Fast Inference V2 (HF API - 3-5s, no download)
-        fast_res = await generate_fast(
-            f"<|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n{full}<|im_end|>\n<|im_start|>assistant\n",
-            max_tokens=FAST_SETTINGS["max_tokens_code"],
-            request_id=request_id,
-        )
-        if fast_res.get("ok") and fast_res.get("text"):
-            raw = fast_res["text"]
-            issues = check_code(raw)
-            if issues:
-                raw = raw + f"\n\n# Guardrail: {','.join(issues)} - fix karke dobara check karo"
-            data = {'code': raw, 'language': lang, 'guardrail_issues': issues}
-            src_used = 'hf_api'
+        # 1. Fast Inference V2 (Skip if cpu_only=True to avoid 402 Router latency)
+        if not FAST_SETTINGS.get("cpu_only", False):
+            fast_res = await generate_fast(
+                f"<|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n{full}<|im_end|>\n<|im_start|>assistant\n",
+                max_tokens=FAST_SETTINGS["max_tokens_code"],
+                request_id=request_id,
+            )
+            if fast_res.get("ok") and fast_res.get("text"):
+                raw = fast_res["text"]
+                issues = check_code(raw)
+                if issues:
+                    raw = raw + f"\n\n# Guardrail: {','.join(issues)} - fix karke dobara check karo"
+                data = {'code': raw, 'language': lang, 'guardrail_issues': issues}
+                src_used = 'hf_api'
 
-        # 2. CPU GGUF Fallback if HF API unavailable
+        # 2. CPU GGUF Engine (n_ctx=2048, n_batch=512, max_tokens=128)
         if data is None:
             for attempt in range(2):
                 try:
