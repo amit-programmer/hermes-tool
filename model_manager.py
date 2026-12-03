@@ -62,7 +62,10 @@ class ModelManager:
     def _get_path(self, model_type: str) -> str:
         files = {
             "normal": ("Qwen/Qwen2.5-1.5B-Instruct-GGUF", "qwen2.5-1.5b-instruct-q4_k_m.gguf"),
-            "coding": ("Qwen/Qwen2.5-Coder-3B-Instruct-GGUF", "qwen2.5-coder-3b-instruct-q4_k_m.gguf"),
+            "coding": (
+                os.getenv("CODING_MODEL_REPO", "SanctumAI/granite-3b-code-instruct-GGUF"),
+                os.getenv("CODING_MODEL_FILE", "granite-3b-code-instruct.Q4_K_M.gguf"),
+            ),
             "logic": ("bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF", "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf"),
             "vision": ("vikhyatk/moondream2", "moondream2-q4_k_m.gguf"),
             "audio": ("openai/whisper-tiny", "whisper-tiny.bin"),

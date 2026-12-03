@@ -114,6 +114,7 @@ from services.fast_config import FAST_SETTINGS
 from services.fast_inference import generate_fast
 from services.security_middleware import is_blocked
 from services.auto_ping import keep_alive_loop
+from services.coding_model_only import get_coding_model, generate_code as generate_coding_only, is_coding
 import psutil
 
 class LazyQueue:
@@ -426,19 +427,19 @@ async def list_models():
     }
 
 async def _run_warmup():
-    """Shared handler to warm up local generation weights and pre-allocate single GGUF cache."""
+    """Shared handler to warm up Granite coding model weights into RAM."""
     start = time.time()
     try:
-        warm_model = FAST_SETTINGS.get("single_model", "coding")
-        dummy = generate_on_cpu("<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n", warm_model, 2)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, get_coding_model)
         latency = (time.time() - start) * 1000.0
         return {
             "status": "warm",
             "latency_ms": round(latency, 2),
-            "model": MODEL_ID,
-            "active_model_type": warm_model,
-            "backend": "GGUF CPU Engine",
-            "message": f"Local GGUF model ({warm_model}) is loaded and ready for inference."
+            "model": "SanctumAI/granite-3b-code-instruct-GGUF",
+            "active_model_type": "coding",
+            "backend": "Granite-3B-Code GGUF CPU Engine",
+            "message": "Granite 3B coding model is loaded and ready for inference."
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
@@ -517,23 +518,33 @@ async def handle_chat(message: str, max_tokens: int = 300) -> str:
                     future.set_result(ans)
                 return ans
 
-        # 5B. Fallback to ZeroGPU or CPU GGUF (bounded by concurrency queue)
+        # 5B. Coding-Only Rule: Normal chitchat par model mat chalao (<1ms template)
+        if not is_coding(msg) and route == "normal":
+            ans = "Main abhi Coding-Only Fast Mode (Granite 3B) pe hu! Mujhe koi bhi code, API, bug fix, ya technical prompt do — turant code likh ke dungi."
+            if not future.done():
+                future.set_result(ans)
+            return ans
+
+        # 5C. Fallback to ZeroGPU or Granite-3B-Code GGUF (bounded by concurrency queue)
         if request_queue.full():
             raise HTTPException(status_code=429, detail="Line full hai, 5 second baad try karo.")
         await request_queue.put(1)
 
+        def _granite_run():
+            llm = get_coding_model()
+            return generate_coding_only(llm, msg, max_tokens=min(effective_max, 128))
+
         try:
             if route == "heavy":
                 try:
-                    logger.info("Routing heavy request to ZeroGPU Qwen Coder...")
+                    logger.info("Routing heavy request to ZeroGPU...")
                     ans = await generate_on_zerogpu(prompt, max_tokens=max(effective_max, 500))
                 except Exception as e:
-                    logger.warning(f"ZeroGPU fallback to CPU coding: {e}")
-                    ans = await loop.run_in_executor(None, generate_on_cpu, prompt, "coding", effective_max)
+                    logger.warning(f"ZeroGPU fallback to Granite coding CPU: {e}")
+                    ans = await loop.run_in_executor(None, _granite_run)
             else:
-                target_type = FAST_SETTINGS.get("single_model", str(route)) if str(route) in ("normal", "logic", "coding") else str(route)
-                logger.info(f"Routing request to CPU GGUF ({target_type}, route={route})...")
-                ans = await loop.run_in_executor(None, generate_on_cpu, prompt, target_type, effective_max)
+                logger.info(f"Routing coding request to Granite-3B-Code CPU (route={route})...")
+                ans = await loop.run_in_executor(None, _granite_run)
         except Exception as gen_err:
             logger.exception(f"Generation error: {gen_err}")
             ans = f"Model timeout / error ho gaya ({type(gen_err).__name__}: {str(gen_err)}). Dobara try karo ya chhota prompt bhejo."

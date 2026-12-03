@@ -130,3 +130,8 @@ def identify_message(msg: str, has_file: bool = False, file_type: Optional[str] 
 
     # 7. Default Normal
     return RouteResult("normal")
+
+
+def is_coding(msg: str) -> bool:
+    """Fast check for whether a prompt should trigger the coding model."""
+    return identify_message(msg) in ("coding", "heavy")

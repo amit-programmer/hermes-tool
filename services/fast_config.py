@@ -7,7 +7,7 @@ FAST_SETTINGS = {
     "n_batch": 128,
     "n_ctx": 4096,
     "max_tokens_chat": 256,  # Fast Mode V2: 256 tokens = 2x fast
-    "max_tokens_code": 256,
+    "max_tokens_code": 128,  # Granite Coding-Only: 128 tokens max for fast CPU codegen
     "history_limit": 4,  # pehle 12 tha, ab 4 = prompt chhota
     "doc_max_chars": 3000,  # pehle 20000+ tha, ab 3000 = prompt chhota
     "temperature": 0.2,  # code ke liye low temp = kam tokens, fast

@@ -6,6 +6,8 @@ from services.codegen_service import _validate
 from services.frontend_guard import check_frontend_ai_look
 from services.fast_config import FAST_SETTINGS, should_swap
 from services.security_middleware import is_blocked
+from services.coding_model_only import MODEL_REPO, MODEL_FILE, is_coding, generate_code as granite_generate_code
+from services.coding_model_only import MODEL_REPO, MODEL_FILE, is_coding, generate_code as granite_generate_code
 
 def test_validation_empty():
     err = _validate({'prompt': '', 'language': 'python'})
@@ -61,6 +63,19 @@ def test_security_middleware():
     assert is_blocked('/health') is False
     assert is_blocked('/v1/chat/completions') is False
 
+def test_coding_model_only():
+    assert MODEL_REPO == 'SanctumAI/granite-3b-code-instruct-GGUF'
+    assert MODEL_FILE == 'granite-3b-code-instruct.Q4_K_M.gguf'
+    assert is_coding('Express me hello world API banao') is True
+    assert is_coding('hi') is False
+    class FakeLlama:
+        def __call__(self, prompt, max_tokens=128, temperature=0.2, stop=None):
+            assert max_tokens == 128
+            assert temperature == 0.2
+            return {'choices': [{'text': 'const app = require("express")();'}]}
+    out = granite_generate_code(FakeLlama(), 'Express hello world')
+    assert 'express' in out
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -72,4 +87,5 @@ if __name__ == '__main__':
     test_frontend_guard_buzzword()
     test_fast_config()
     test_security_middleware()
+    test_coding_model_only()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")
