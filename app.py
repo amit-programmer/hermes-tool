@@ -114,6 +114,8 @@ from services.fast_config import FAST_SETTINGS
 from services.fast_inference import generate_fast
 from services.security_middleware import is_blocked
 from services.auto_ping import keep_alive_loop
+from services.dual_model_manager import dual_manager, generate_dual, stream_dual
+from services.warmup_fix_v4 import warmup_model_on_startup, keep_warm_loop
 from services.coding_model_cpu_only_v3 import (
     get_coding_model,
     get_coding_model_cpu,
@@ -229,8 +231,8 @@ model_load_error = None
 # --- FastAPI App Initialization with Lifespan & Bot-Blocking Middleware ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup & shutdown lifecycle: HF auth, lazy-loading init, and background auto-ping."""
-    logger.info("Somi Multi-Model Gateway initialized in Lazy-Loading / Fast Inference V2 mode.")
+    """Startup & shutdown lifecycle: HF auth, V4 startup warmup, keep-warm loop, and auto-ping."""
+    logger.info("Somi Multi-Model Gateway initialized in V4 Warm-Pool + Dual-Model CPU mode.")
     if HF_TOKEN:
         try:
             import huggingface_hub
@@ -240,14 +242,17 @@ async def lifespan(app: FastAPI):
             logger.warning(f"HF Hub login note: {e}")
 
     ping_task = asyncio.create_task(keep_alive_loop())
+    warm_task = asyncio.create_task(keep_warm_loop())
+    startup_warm_task = asyncio.create_task(warmup_model_on_startup())
     try:
         yield
     finally:
-        ping_task.cancel()
-        try:
-            await ping_task
-        except asyncio.CancelledError:
-            pass
+        for t in (ping_task, warm_task, startup_warm_task):
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
 
 app = FastAPI(
     title="Somi Multi-Model AI Gateway",
@@ -402,8 +407,8 @@ async def health_check():
     uptime = time.time() - START_TIME
     vm = psutil.virtual_memory()
     cpu_p = psutil.cpu_percent(interval=None)
-    active_cpu_model = model_manager.manager.current_model_type if hasattr(model_manager, "manager") else None
-    device_name = "cpu_gguf_active" if active_cpu_model else "hf_api_ready_lazy_gguf"
+    active_cpu_model = dual_manager.current_type or (model_manager.manager.current_model_type if hasattr(model_manager, "manager") else None)
+    device_name = "cpu_gguf_warm_pool" if active_cpu_model else "cpu_lazy_unloaded"
 
     return {
         "status": "healthy",
@@ -433,20 +438,21 @@ async def list_models():
     }
 
 async def _run_warmup():
-    """Shared handler to warm up Granite coding model weights into RAM."""
+    """Shared handler to load active model and run 1-token KV/CPU warmup (V4)."""
     start = time.time()
     try:
-        await get_coding_model_cpu()
+        warm_type = dual_manager.current_type or "coding"
+        await dual_manager.warm(warm_type)
         latency = (time.time() - start) * 1000.0
         return {
             "status": "warm",
             "latency_ms": round(latency, 2),
-            "model": "SanctumAI/granite-3b-code-instruct-GGUF",
-            "active_model_type": "coding",
+            "model": "SanctumAI/granite-3b-code-instruct-GGUF" if warm_type == "coding" else "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+            "active_model_type": warm_type,
             "n_ctx": 2048,
             "n_batch": 512,
-            "backend": "Granite-3B-Code GGUF CPU Engine V3",
-            "message": "Granite 3B coding model V3 (n_ctx=2048, n_batch=512) is loaded and ready."
+            "backend": "Dual-Model V4 Warm Pool (CPU)",
+            "message": f"Model '{warm_type}' (n_ctx=2048, n_batch=512) is loaded and KV-warmed."
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
@@ -470,13 +476,13 @@ async def generate_on_zerogpu(prompt_text: str, max_tokens: int = 500) -> str:
 
 async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "", doc_text: str = "") -> str:
     """
-    Unified Central Brain Pipeline (CPU-Only V3):
+    Unified Central Brain Pipeline (V4 Warm Pool + Dual-Model CPU):
     1. Greeting? -> <1ms Template
     2. Identity? -> <1ms Template (Somi AI Co-Founder)
-    3. Cache? -> <5ms DiskCache (pure MD5 key, zero session/timestamp)
-    4. Promise? -> If same prompt is currently generating, await that future
-    5. Coding-Only Gate -> Casual chat returns <1ms template; Coding bypasses 402 Router -> Granite CPU V3 (n_ctx=2048, n_batch=512)
-    6. Cache save & resolve promise
+    3. Router -> 'coding' (Granite 3B) vs 'nontech' (Qwen 1.5B)
+    4. Model-Scoped Cache -> MD5(want|msg) <5ms DiskCache (coding aur nontech cache alag)
+    5. Promise -> If same prompt+model is currently generating, await that future
+    6. DualModelManager -> 1 active model in RAM with clean swap (n_ctx=2048, n_batch=512)
     """
     msg = (message or "").strip()
     if not msg:
@@ -492,14 +498,16 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
     if route == "identity":
         return "Mera naam Somi hai. Main tumhari AI Co-Founder hu. Tumhare har project, coding aur business logic me sath dungi."
 
-    # 3. Fast-Path: Persistent DiskCache (<5ms, pure MD5 hash key)
-    cached = cache_manager.get(msg)
+    # 3. Dual Router + Model-Scoped Cache (<5ms, coding & nontech kept separate)
+    want = "coding" if is_coding(msg) else "nontech"
+    scoped_msg = f"{want}|{msg}"
+    cached = cache_manager.get(scoped_msg)
     if cached:
-        logger.info(f"[Cache Hit] Immediate return for query: {msg[:30]}...")
+        logger.info(f"[Cache Hit:{want}] Immediate return for query: {msg[:30]}...")
         return cached
 
     # 4. In-Flight Promise Deduplication (avoids duplicate concurrent model inference)
-    cache_key = hashlib.md5(msg.lower().encode("utf-8")).hexdigest()
+    cache_key = hashlib.md5(scoped_msg.lower().encode("utf-8")).hexdigest()
     if cache_key in _inflight:
         logger.info(f"[In-Flight Dedup] Awaiting active generation for: {msg[:30]}...")
         try:
@@ -521,19 +529,12 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
             if fast_res.get("ok") and fast_res.get("text"):
                 ans = sanitize_assistant_output(fast_res["text"])
                 if ans:
-                    cache_manager.set(msg, ans)
+                    cache_manager.set(scoped_msg, ans)
                     if not future.done():
                         future.set_result(ans)
                     return ans
 
-        # 5B. Coding-Only Rule: Normal chitchat par model mat chalao (<1ms template)
-        if not is_coding(msg) and route == "normal":
-            ans = "Main abhi Coding-Only Fast Mode (Granite 3B) pe hu! Mujhe koi bhi code, API, bug fix, ya technical prompt do — turant code likh ke dungi."
-            if not future.done():
-                future.set_result(ans)
-            return ans
-
-        # 5C. Direct CPU Granite-3B-Code V3 (Router bypass: 0 x 402 delay, n_ctx=2048, n_batch=512)
+        # 5B. Dual-Model CPU V4 (Granite 3B for coding, Qwen 1.5B for nontech, swap on demand)
         if request_queue.full():
             raise HTTPException(status_code=429, detail="Line full hai, 5 second baad try karo.")
         await request_queue.put(1)
@@ -544,13 +545,13 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
                     logger.info("Routing heavy request to ZeroGPU...")
                     ans = await generate_on_zerogpu(msg, max_tokens=max(effective_max, 256))
                 except Exception as e:
-                    logger.warning(f"ZeroGPU fallback to Granite coding CPU V3: {e}")
-                    llm = await get_coding_model_cpu()
-                    ans = await asyncio.to_thread(generate_coding_only, llm, msg, effective_max, history_text, doc_text)
+                    logger.warning(f"ZeroGPU fallback to DualModel coding CPU: {e}")
+                    llm = await dual_manager.get_model("coding")
+                    ans = await asyncio.to_thread(generate_dual, llm, msg, "coding", effective_max, history_text, doc_text)
             else:
-                logger.info(f"Routing coding request directly to Granite CPU V3 (route={route}, max_tokens={effective_max})...")
-                llm = await get_coding_model_cpu()
-                ans = await asyncio.to_thread(generate_coding_only, llm, msg, effective_max, history_text, doc_text)
+                logger.info(f"Routing request to DualModel CPU (want={want}, route={route}, max_tokens={effective_max})...")
+                llm = await dual_manager.get_model(want)
+                ans = await asyncio.to_thread(generate_dual, llm, msg, want, effective_max, history_text, doc_text)
         except Exception as gen_err:
             logger.exception(f"Generation error: {gen_err}")
             ans = f"Model timeout / error ho gaya ({type(gen_err).__name__}: {str(gen_err)}). Dobara try karo ya chhota prompt bhejo."
@@ -563,7 +564,7 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
 
         ans = sanitize_assistant_output(ans)
         if ans:
-            cache_manager.set(msg, ans)
+            cache_manager.set(scoped_msg, ans)
 
         if not future.done():
             future.set_result(ans)
@@ -616,13 +617,14 @@ async def chat_completions(req: ChatCompletionRequest):
     history_text = "\n".join(hist_turns)[-600:]
     eff_max = min(req.max_tokens or FAST_SETTINGS["max_tokens_code"], FAST_SETTINGS["max_tokens_code"])
 
-    # 1. Real-time Streaming (SSE): Instant on fast-path/cache, true token-by-token on CPU coding
+    # 1. Real-time Streaming (SSE): Instant on fast-path/cache, true token-by-token on Dual CPU
+    want_peek = "coding" if is_coding(last_user_msg) else "nontech"
+    scoped_peek = f"{want_peek}|{last_user_msg}"
     if req.stream:
         route_peek = identify_message(last_user_msg)
         is_fast_path = (
             route_peek in ("greeting", "identity")
-            or cache_manager.has(last_user_msg)
-            or (not is_coding(last_user_msg) and route_peek == "normal")
+            or cache_manager.has(scoped_peek)
         )
 
         async def event_generator():
@@ -660,15 +662,15 @@ async def chat_completions(req: ChatCompletionRequest):
                         yield f"data: {json.dumps(chunk)}\n\n"
                         await asyncio.sleep(0.005)
                 else:
-                    # True token-by-token CPU streaming (first token in ~2-3s)
-                    llm = await get_coding_model_cpu()
+                    # True token-by-token Dual CPU streaming (Granite coding / Qwen nontech)
+                    llm = await dual_manager.get_model(want_peek)
                     token_q: asyncio.Queue = asyncio.Queue()
                     loop = asyncio.get_running_loop()
                     acc = []
 
                     def _producer():
                         try:
-                            for tok in stream_code_cpu(llm, last_user_msg, max_tokens=eff_max, history_text=history_text, doc_text=doc_text):
+                            for tok in stream_dual(llm, last_user_msg, want_peek, max_tokens=eff_max, history_text=history_text, doc_text=doc_text):
                                 loop.call_soon_threadsafe(token_q.put_nowait, tok)
                         except Exception as prod_err:
                             loop.call_soon_threadsafe(token_q.put_nowait, f"\n[Generation Error: {prod_err}]")
@@ -697,7 +699,7 @@ async def chat_completions(req: ChatCompletionRequest):
 
                     full_text = sanitize_assistant_output("".join(acc))
                     if full_text:
-                        cache_manager.set(last_user_msg, full_text)
+                        cache_manager.set(scoped_peek, full_text)
                         if session:
                             session.add_message("assistant", full_text)
 
@@ -776,7 +778,8 @@ async def chat_completions(req: ChatCompletionRequest):
         "_gateway_metadata": {
             "execution_time_seconds": round(duration, 3),
             "route": str(identify_message(last_user_msg)),
-            "cached": cache_manager.has(last_user_msg)
+            "model_used": want_peek,
+            "cached": cache_manager.has(scoped_peek)
         }
     }
     if req.session_id:
@@ -801,10 +804,12 @@ async def direct_chat_endpoint(req: DirectChatRequest):
     answer = await handle_chat(msg, max_tokens=req.max_tokens or 300)
     latency_ms = (time.time() - t0) * 1000.0
 
+    want_msg = "coding" if is_coding(msg) else "nontech"
     return {
         "answer": answer,
         "route": str(identify_message(msg)),
-        "cached": cache_manager.has(msg),
+        "model_used": want_msg,
+        "cached": cache_manager.has(f"{want_msg}|{msg}"),
         "latency_ms": round(latency_ms, 2)
     }
 

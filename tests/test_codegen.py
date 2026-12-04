@@ -7,6 +7,7 @@ from services.frontend_guard import check_frontend_ai_look
 from services.fast_config import FAST_SETTINGS, should_swap
 from services.security_middleware import is_blocked
 from services.coding_model_only import MODEL_REPO, MODEL_FILE, is_coding, build_cpu_prompt, generate_code as granite_generate_code, stream_code_cpu
+from services.dual_model_manager import MODELS as DUAL_MODELS, build_prompt as dual_build_prompt, generate_dual, stream_dual
 from services.coding_model_only import MODEL_REPO, MODEL_FILE, is_coding, generate_code as granite_generate_code
 
 def test_validation_empty():
@@ -87,6 +88,22 @@ def test_coding_model_only():
     streamed = "".join(stream_code_cpu(FakeLlama(), 'Express hello world'))
     assert streamed == 'const app = 1;'
 
+def test_dual_model_manager():
+    assert DUAL_MODELS['coding'][0] == 'SanctumAI/granite-3b-code-instruct-GGUF'
+    assert DUAL_MODELS['nontech'][0] == 'Qwen/Qwen2.5-1.5B-Instruct-GGUF'
+    p_code = dual_build_prompt('express api', 'coding')
+    p_nontech = dual_build_prompt('Delhi places', 'nontech')
+    assert p_code.startswith('Code only.')
+    assert 'Hinglish' in p_nontech
+    class FakeDualLlama:
+        def __call__(self, prompt, max_tokens=128, temperature=0.2, stop=None, stream=False):
+            if stream:
+                return iter([{'choices': [{'text': 'India '}]}, {'choices': [{'text': 'Gate'}]}])
+            return {'choices': [{'text': f't={temperature}'}]}
+    assert generate_dual(FakeDualLlama(), 'express', 'coding') == 't=0.2'
+    assert generate_dual(FakeDualLlama(), 'delhi', 'nontech') == 't=0.4'
+    assert "".join(stream_dual(FakeDualLlama(), 'delhi', 'nontech')) == 'India Gate'
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -99,4 +116,5 @@ if __name__ == '__main__':
     test_fast_config()
     test_security_middleware()
     test_coding_model_only()
+    test_dual_model_manager()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

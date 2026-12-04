@@ -1,8 +1,8 @@
 {
   "app.py": {
-    "mtime": 1796312513.397468,
-    "seen": 1796312871.6737664,
-    "ast_hash": "b38cfb7aba49aff835804514666f7929",
+    "mtime": 1796398549.6169872,
+    "seen": 1796398943.5153892,
+    "ast_hash": "b7ec248c2f1294d02316b4f896f24ead",
     "semantic_hash": ""
   },
   "big_file_handler.py": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "tests/test_codegen.py": {
-    "mtime": 1796312334.7002208,
-    "seen": 1796312871.6737664,
-    "ast_hash": "d3dc8a0f6c7ae2419b1cff749d11d95b",
+    "mtime": 1796398616.2338734,
+    "seen": 1796398943.5153892,
+    "ast_hash": "80e249d3fb9756bb77b5998a8940bc44",
     "semantic_hash": ""
   },
   "tests/test_codegen_service.py": {
@@ -198,9 +198,9 @@
     "semantic_hash": ""
   },
   "services/auto_ping.py": {
-    "mtime": 1796222112.1167793,
-    "seen": 1796223374.6998327,
-    "ast_hash": "e82109347cbb1a0652e8e41efcfa6b1f",
+    "mtime": 1796397785.7689354,
+    "seen": 1796398943.5153892,
+    "ast_hash": "0edbf00341ce3832745754065364c0d5",
     "semantic_hash": ""
   },
   "services/fast_inference.py": {
@@ -255,6 +255,36 @@
     "mtime": 1796312216.7183633,
     "seen": 1796312871.6737664,
     "ast_hash": "12a45d1eda2282272dc3c3ab2f70f1aa",
+    "semantic_hash": ""
+  },
+  "services/dual_model_manager.py": {
+    "mtime": 1796397744.048296,
+    "seen": 1796398943.5153892,
+    "ast_hash": "444d339810a0d5f9c03931098526375a",
+    "semantic_hash": ""
+  },
+  "services/warmup_fix_v4.py": {
+    "mtime": 1796397760.6198835,
+    "seen": 1796398943.5153892,
+    "ast_hash": "c380db656f18c90cb6392e8f22520164",
+    "semantic_hash": ""
+  },
+  "BEST_ARCHITECTURE_CPU_V4.md": {
+    "mtime": 1796397646.1256752,
+    "seen": 1796398943.5153892,
+    "ast_hash": "ce3ce03d6d6ae0027c5fd99051bae38c",
+    "semantic_hash": ""
+  },
+  "DUAL_MODEL_BEST_ARCHITECTURE.md": {
+    "mtime": 1796397673.9949942,
+    "seen": 1796398943.5153892,
+    "ast_hash": "87d8f5d1b8237ff555534df1cf5baf47",
+    "semantic_hash": ""
+  },
+  "SETUP_ORDER_CODING_THEN_NONTECH.md": {
+    "mtime": 1796397710.7438538,
+    "seen": 1796398943.5153892,
+    "ast_hash": "fe44efc889b9d1d01b290958d6724cfb",
     "semantic_hash": ""
   }
 }
