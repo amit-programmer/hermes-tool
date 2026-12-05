@@ -1,8 +1,8 @@
 {
   "app.py": {
-    "mtime": 1796402413.8139322,
-    "seen": 1796479218.687231,
-    "ast_hash": "6588270a2cb0672dd53cfe9ee0f34d67",
+    "mtime": 1796486298.817154,
+    "seen": 1796487401.2114751,
+    "ast_hash": "d6c6e2ee526a2c43290fa5f357ec460b",
     "semantic_hash": ""
   },
   "big_file_handler.py": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "tests/test_codegen.py": {
-    "mtime": 1796403068.6995049,
-    "seen": 1796479218.687231,
-    "ast_hash": "9a901b1d5ea01b60e213af283a17c570",
+    "mtime": 1796486377.205107,
+    "seen": 1796487401.2114751,
+    "ast_hash": "b5d3406f4d21c0025a51d7c8001dc895",
     "semantic_hash": ""
   },
   "tests/test_codegen_service.py": {
@@ -180,9 +180,9 @@
     "semantic_hash": ""
   },
   "services/fast_config.py": {
-    "mtime": 1796402233.0255425,
-    "seen": 1796479218.687231,
-    "ast_hash": "34b193309f90d88e420a500f9d620977",
+    "mtime": 1796486293.3417103,
+    "seen": 1796487401.2114751,
+    "ast_hash": "a8d18deb7ce6d5a26578b30701ca7481",
     "semantic_hash": ""
   },
   "FAST_MODE.md": {
@@ -288,15 +288,27 @@
     "semantic_hash": ""
   },
   "services/dual_model_manager_safe.py": {
-    "mtime": 1796402405.8799639,
-    "seen": 1796479218.687231,
-    "ast_hash": "32bc3e290bf4d82700a9b62771c0161d",
+    "mtime": 1796486289.2723138,
+    "seen": 1796487401.2114751,
+    "ast_hash": "c8444753934e09661913ee0b4a9ba29d",
     "semantic_hash": ""
   },
   "FIX_EXIT_139_SEGFAULT.md": {
     "mtime": 1796402192.7831988,
     "seen": 1796479218.687231,
     "ast_hash": "a0b868fcf86951cac9776fdbb46125dd",
+    "semantic_hash": ""
+  },
+  "services/fix_cutoff_speed_quality.py": {
+    "mtime": 1796486212.6014426,
+    "seen": 1796487401.2114751,
+    "ast_hash": "ac0b70ac2dfd806f9a9256adcecd8ea8",
+    "semantic_hash": ""
+  },
+  "FIX_CUTOFF_SPEED_QUALITY.md": {
+    "mtime": 1796486211.7682512,
+    "seen": 1796487401.2114751,
+    "ast_hash": "5ad82319c48761aff27c103b9fcc880e",
     "semantic_hash": ""
   }
 }

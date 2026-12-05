@@ -50,9 +50,10 @@ def test_fast_config():
     assert FAST_SETTINGS['cpu_only'] is True
     assert FAST_SETTINGS['n_ctx'] == 2048
     assert FAST_SETTINGS['n_batch'] == 128
-    assert FAST_SETTINGS['n_threads'] == 4
-    assert FAST_SETTINGS['max_tokens_chat'] == 128
-    assert FAST_SETTINGS['max_tokens_code'] == 128
+    assert FAST_SETTINGS['n_threads'] == 2
+    assert FAST_SETTINGS['max_tokens_chat'] == 256
+    assert FAST_SETTINGS['max_tokens_code'] == 512
+    assert FAST_SETTINGS['temperature'] == 0.1
     assert FAST_SETTINGS['history_limit'] == 2
     assert FAST_SETTINGS['doc_max_chars'] == 1200
     assert should_swap('coding', 'normal') is False
@@ -90,19 +91,23 @@ def test_coding_model_only():
     assert streamed == 'const app = 1;'
 
 def test_dual_model_manager():
+    from services.fix_cutoff_speed_quality import resolve_max_tokens
     assert DUAL_MODELS['coding'][0] == 'SanctumAI/granite-3b-code-instruct-GGUF'
     assert DUAL_MODELS['nontech'][0] == 'Qwen/Qwen2.5-1.5B-Instruct-GGUF'
+    assert resolve_max_tokens('coding', 128) == 512
+    assert resolve_max_tokens('nontech', 128) == 256
     p_code = dual_build_prompt('express api', 'coding')
     p_nontech = dual_build_prompt('Delhi places', 'nontech')
-    assert p_code.startswith('Code only.')
-    assert 'Hinglish' in p_nontech
+    assert p_code.startswith('<|system|>')
+    assert '<|user|>\nexpress api\n<|assistant|>' in p_code
+    assert 'Hinglish' in p_nontech and 'Do not repeat same line' in p_nontech
     class FakeDualLlama:
-        def __call__(self, prompt, max_tokens=128, temperature=0.2, stop=None, stream=False):
+        def __call__(self, prompt, max_tokens=512, temperature=0.1, top_p=0.9, repeat_penalty=1.1, stop=None, stream=False):
             if stream:
                 return iter([{'choices': [{'text': 'India '}]}, {'choices': [{'text': 'Gate'}]}])
-            return {'choices': [{'text': f't={temperature}'}]}
-    assert generate_dual(FakeDualLlama(), 'express', 'coding') == 't=0.2'
-    assert generate_dual(FakeDualLlama(), 'delhi', 'nontech') == 't=0.4'
+            return {'choices': [{'text': f't={temperature},m={max_tokens},rp={repeat_penalty},tp={top_p}'}]}
+    assert generate_dual(FakeDualLlama(), 'express', 'coding', max_tokens=128) == 't=0.1,m=512,rp=1.1,tp=0.9'
+    assert generate_dual(FakeDualLlama(), 'delhi', 'nontech', max_tokens=128) == 't=0.3,m=256,rp=1.15,tp=0.9'
     assert "".join(stream_dual(FakeDualLlama(), 'delhi', 'nontech')) == 'India Gate'
 
 def test_safe_dual_manager_139_fix():
@@ -127,7 +132,7 @@ def test_safe_dual_manager_139_fix():
         def close(self):
             closed_models.append(self.model_path)
 
-        def __call__(self, prompt, max_tokens=128, temperature=0.2, stop=None, stream=False):
+        def __call__(self, prompt, max_tokens=512, temperature=0.1, stop=None, stream=False, **kwargs):
             with concurrent_state["lock"]:
                 concurrent_state["active"] += 1
                 concurrent_state["max_active"] = max(
@@ -166,7 +171,7 @@ def test_safe_dual_manager_139_fix():
         # Verify CPU-safe load params
         assert init_kwargs[0]["n_ctx"] == 2048
         assert init_kwargs[0]["n_batch"] == 128
-        assert init_kwargs[0]["n_threads"] <= 4
+        assert init_kwargs[0]["n_threads"] == 2
 
         # Stream while another generate_safe runs -> still serialized, swaps safely with close()
         async def _collect_stream():

@@ -11,6 +11,14 @@ import logging
 import os
 from typing import AsyncGenerator, Generator, Optional
 
+from services.fix_cutoff_speed_quality import (
+    CPU_THREADS,
+    MAX_TOKENS_CODING,
+    STOP_TOKENS,
+    build_prompt_v5,
+    get_generation_params,
+)
+
 logger = logging.getLogger("somi.dual")
 
 MODEL_DIR = "/data/models" if os.path.exists("/data") else os.path.abspath("./models")
@@ -33,33 +41,17 @@ def build_prompt(
     history_text: str = "",
     doc_text: str = "",
 ) -> str:
-    """Build a compact prompt sized safely for n_ctx=2048."""
-    want_norm = "coding" if want == "coding" else "nontech"
-    sections = []
-
-    if want_norm == "coding":
-        sections.append(
-            "Code only. Provide clean, working code with minimal explanation."
-        )
-    else:
-        sections.append(
-            "You are a helpful assistant. Answer in clear, short Hinglish."
-        )
-
-    if doc_text:
-        sections.append(f"Context:\n{doc_text[:1200]}")
-    if history_text:
-        sections.append(f"Recent History:\n{history_text[-600:]}")
-
-    sections.append(f"User: {prompt}\nAssistant:")
-    return "\n\n".join(sections)
+    """Build structured <|system|>/<|user|>/<|assistant|> prompt sized for n_ctx=2048."""
+    return build_prompt_v5(
+        prompt, want=want, history_text=history_text, doc_text=doc_text
+    )
 
 
 def generate_dual(
     llm,
     prompt: str,
     want: str = "coding",
-    max_tokens: int = 128,
+    max_tokens: int = MAX_TOKENS_CODING,
     history_text: str = "",
     doc_text: str = "",
 ) -> str:
@@ -67,12 +59,14 @@ def generate_dual(
     full_prompt = build_prompt(
         prompt, want=want, history_text=history_text, doc_text=doc_text
     )
-    temp = 0.2 if want == "coding" else 0.4
+    params = get_generation_params(want, max_tokens)
     out = llm(
         full_prompt,
-        max_tokens=max_tokens,
-        temperature=temp,
-        stop=["</s>", "<|end|>", "<|im_end|>"],
+        max_tokens=params["max_tokens"],
+        temperature=params["temperature"],
+        top_p=params["top_p"],
+        repeat_penalty=params["repeat_penalty"],
+        stop=STOP_TOKENS,
     )
     return out["choices"][0]["text"].strip()
 
@@ -81,7 +75,7 @@ def stream_dual(
     llm,
     prompt: str,
     want: str = "coding",
-    max_tokens: int = 128,
+    max_tokens: int = MAX_TOKENS_CODING,
     history_text: str = "",
     doc_text: str = "",
 ) -> Generator[str, None, None]:
@@ -89,12 +83,14 @@ def stream_dual(
     full_prompt = build_prompt(
         prompt, want=want, history_text=history_text, doc_text=doc_text
     )
-    temp = 0.2 if want == "coding" else 0.4
+    params = get_generation_params(want, max_tokens)
     stream = llm(
         full_prompt,
-        max_tokens=max_tokens,
-        temperature=temp,
-        stop=["</s>", "<|end|>", "<|im_end|>"],
+        max_tokens=params["max_tokens"],
+        temperature=params["temperature"],
+        top_p=params["top_p"],
+        repeat_penalty=params["repeat_penalty"],
+        stop=STOP_TOKENS,
         stream=True,
     )
     for chunk in stream:
@@ -171,7 +167,7 @@ class DualModelManagerSafe:
         path = self._get_path(want_norm)
         from llama_cpp import Llama
 
-        threads = int(os.getenv("CPU_THREADS", str(min(4, os.cpu_count() or 4))))
+        threads = int(os.getenv("CPU_THREADS", str(CPU_THREADS)))
         self.current = Llama(
             model_path=path,
             n_ctx=2048,
@@ -201,7 +197,7 @@ class DualModelManagerSafe:
         self,
         want: str,
         prompt: str,
-        max_tokens: int = 128,
+        max_tokens: int = MAX_TOKENS_CODING,
         history_text: str = "",
         doc_text: str = "",
     ) -> str:
@@ -226,7 +222,7 @@ class DualModelManagerSafe:
         self,
         want: str,
         prompt: str,
-        max_tokens: int = 128,
+        max_tokens: int = MAX_TOKENS_CODING,
         history_text: str = "",
         doc_text: str = "",
     ) -> AsyncGenerator[str, None]:

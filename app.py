@@ -120,6 +120,7 @@ from services.dual_model_manager_safe import (
     safe_dual_manager,
     stream_dual,
 )
+from services.fix_cutoff_speed_quality import resolve_max_tokens
 from services.warmup_fix_v4 import warmup_model_on_startup, keep_warm_loop
 from services.coding_model_cpu_only_v3 import (
     get_coding_model,
@@ -525,7 +526,7 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
     _inflight[cache_key] = future
 
     try:
-        effective_max = min(max_tokens or FAST_SETTINGS["max_tokens_code"], FAST_SETTINGS["max_tokens_code"])
+        effective_max = resolve_max_tokens(want, max_tokens)
 
         # 5A. Optional HF Router only when cpu_only is explicitly False
         if not FAST_SETTINGS.get("cpu_only", True):
@@ -630,10 +631,10 @@ async def chat_completions(req: ChatCompletionRequest):
         if m.content:
             hist_turns.append(f"{m.role}:{m.content.strip()}")
     history_text = "\n".join(hist_turns)[-600:]
-    eff_max = min(req.max_tokens or FAST_SETTINGS["max_tokens_code"], FAST_SETTINGS["max_tokens_code"])
+    want_peek = "coding" if is_coding(last_user_msg) else "nontech"
+    eff_max = resolve_max_tokens(want_peek, req.max_tokens)
 
     # 1. Real-time Streaming (SSE): Instant on fast-path/cache, true token-by-token on Dual CPU
-    want_peek = "coding" if is_coding(last_user_msg) else "nontech"
     scoped_peek = f"{want_peek}|{last_user_msg}"
     if req.stream:
         route_peek = identify_message(last_user_msg)
