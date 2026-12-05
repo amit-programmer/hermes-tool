@@ -49,7 +49,8 @@ def test_fast_config():
     assert FAST_SETTINGS['single_model'] == 'coding'
     assert FAST_SETTINGS['cpu_only'] is True
     assert FAST_SETTINGS['n_ctx'] == 2048
-    assert FAST_SETTINGS['n_batch'] == 512
+    assert FAST_SETTINGS['n_batch'] == 128
+    assert FAST_SETTINGS['n_threads'] == 4
     assert FAST_SETTINGS['max_tokens_chat'] == 128
     assert FAST_SETTINGS['max_tokens_code'] == 128
     assert FAST_SETTINGS['history_limit'] == 2
@@ -104,6 +105,96 @@ def test_dual_model_manager():
     assert generate_dual(FakeDualLlama(), 'delhi', 'nontech') == 't=0.4'
     assert "".join(stream_dual(FakeDualLlama(), 'delhi', 'nontech')) == 'India Gate'
 
+def test_safe_dual_manager_139_fix():
+    import asyncio
+    import threading
+    import time
+    import types
+    from services.dual_model_manager_safe import DualModelManagerSafe
+
+    mgr = DualModelManagerSafe()
+    assert mgr._gen_lock is None  # Lazy init avoids Windows import/loop hang
+
+    init_kwargs = []
+    closed_models = []
+    concurrent_state = {"active": 0, "max_active": 0, "lock": threading.Lock()}
+
+    class MockLlama:
+        def __init__(self, **kwargs):
+            init_kwargs.append(kwargs)
+            self.model_path = kwargs.get("model_path", "")
+
+        def close(self):
+            closed_models.append(self.model_path)
+
+        def __call__(self, prompt, max_tokens=128, temperature=0.2, stop=None, stream=False):
+            with concurrent_state["lock"]:
+                concurrent_state["active"] += 1
+                concurrent_state["max_active"] = max(
+                    concurrent_state["max_active"], concurrent_state["active"]
+                )
+            try:
+                time.sleep(0.05)
+                if stream:
+                    def _gen():
+                        yield {"choices": [{"text": "hello "}]}
+                        time.sleep(0.03)
+                        yield {"choices": [{"text": "world"}]}
+                    return _gen()
+                return {"choices": [{"text": "safe_ok"}]}
+            finally:
+                with concurrent_state["lock"]:
+                    concurrent_state["active"] -= 1
+
+    fake_llama_mod = types.ModuleType("llama_cpp")
+    fake_llama_mod.Llama = MockLlama
+    prev_mod = sys.modules.get("llama_cpp")
+    sys.modules["llama_cpp"] = fake_llama_mod
+    mgr._get_path = lambda want: f"/tmp/{want}.gguf"
+
+    async def _run():
+        # Concurrent generate_safe calls + warm must serialize (max_active == 1)
+        g1 = asyncio.create_task(mgr.generate_safe("coding", "write python"))
+        await asyncio.sleep(0.01)
+        assert mgr.is_busy is True
+        warmed_while_busy = await mgr.warm("coding")
+        assert warmed_while_busy is False
+        g2 = asyncio.create_task(mgr.generate_safe("coding", "write js"))
+        r1, r2 = await asyncio.gather(g1, g2)
+        assert r1 == "safe_ok" and r2 == "safe_ok"
+
+        # Verify CPU-safe load params
+        assert init_kwargs[0]["n_ctx"] == 2048
+        assert init_kwargs[0]["n_batch"] == 128
+        assert init_kwargs[0]["n_threads"] <= 4
+
+        # Stream while another generate_safe runs -> still serialized, swaps safely with close()
+        async def _collect_stream():
+            parts = []
+            async for tok in mgr.stream_safe("nontech", "hi"):
+                parts.append(tok)
+            return "".join(parts)
+
+        s_res, g3 = await asyncio.gather(
+            _collect_stream(),
+            mgr.generate_safe("nontech", "follow up"),
+        )
+        assert s_res == "hello world"
+        assert g3 == "safe_ok"
+        assert "/tmp/coding.gguf" in closed_models
+        assert concurrent_state["max_active"] == 1
+
+        # Idle warm runs cleanly
+        assert await mgr.warm("nontech") is True
+
+    try:
+        asyncio.run(_run())
+    finally:
+        if prev_mod is not None:
+            sys.modules["llama_cpp"] = prev_mod
+        else:
+            sys.modules.pop("llama_cpp", None)
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -117,4 +208,5 @@ if __name__ == '__main__':
     test_security_middleware()
     test_coding_model_only()
     test_dual_model_manager()
+    test_safe_dual_manager_139_fix()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

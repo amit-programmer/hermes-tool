@@ -33,10 +33,14 @@ async def keep_warm_loop():
     while True:
         try:
             await asyncio.sleep(interval_sec)
-            from services.dual_model_manager import dual_manager
+            from services.dual_model_manager_safe import safe_dual_manager as dual_manager
+            if dual_manager.is_busy:
+                logger.info("[KeepWarm V4] Skipping warm tick: model is busy.")
+                continue
             target = dual_manager.current_type or "coding"
-            await dual_manager.warm(target)
-            logger.info(f"[KeepWarm V4] 1-token keep-warm done for '{target}'.")
+            warmed = await dual_manager.warm(target)
+            if warmed:
+                logger.info(f"[KeepWarm V4] 1-token keep-warm done for '{target}'.")
         except asyncio.CancelledError:
             logger.info("[KeepWarm V4] Keep-warm loop stopped cleanly.")
             break

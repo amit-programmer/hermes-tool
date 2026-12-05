@@ -1,0 +1,305 @@
+"""
+Safe Dual Model Manager (Exit Code 139 / SIGSEGV Fix).
+Serializes all llama-cpp model loads, swaps, generations, streams, and warmups
+behind a single lazy asyncio.Lock, explicitly calls .close() before unloading,
+and enforces safe CPU memory limits (n_ctx=2048, n_batch=128, n_threads<=4).
+"""
+
+import asyncio
+import gc
+import logging
+import os
+from typing import AsyncGenerator, Generator, Optional
+
+logger = logging.getLogger("somi.dual")
+
+MODEL_DIR = "/data/models" if os.path.exists("/data") else os.path.abspath("./models")
+
+MODELS = {
+    "coding": (
+        "SanctumAI/granite-3b-code-instruct-GGUF",
+        "granite-3b-code-instruct.Q4_K_M.gguf",
+    ),
+    "nontech": (
+        "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+    ),
+}
+
+
+def build_prompt(
+    prompt: str,
+    want: str = "coding",
+    history_text: str = "",
+    doc_text: str = "",
+) -> str:
+    """Build a compact prompt sized safely for n_ctx=2048."""
+    want_norm = "coding" if want == "coding" else "nontech"
+    sections = []
+
+    if want_norm == "coding":
+        sections.append(
+            "Code only. Provide clean, working code with minimal explanation."
+        )
+    else:
+        sections.append(
+            "You are a helpful assistant. Answer in clear, short Hinglish."
+        )
+
+    if doc_text:
+        sections.append(f"Context:\n{doc_text[:1200]}")
+    if history_text:
+        sections.append(f"Recent History:\n{history_text[-600:]}")
+
+    sections.append(f"User: {prompt}\nAssistant:")
+    return "\n\n".join(sections)
+
+
+def generate_dual(
+    llm,
+    prompt: str,
+    want: str = "coding",
+    max_tokens: int = 128,
+    history_text: str = "",
+    doc_text: str = "",
+) -> str:
+    """Run synchronous completion against a loaded Llama instance."""
+    full_prompt = build_prompt(
+        prompt, want=want, history_text=history_text, doc_text=doc_text
+    )
+    temp = 0.2 if want == "coding" else 0.4
+    out = llm(
+        full_prompt,
+        max_tokens=max_tokens,
+        temperature=temp,
+        stop=["</s>", "<|end|>", "<|im_end|>"],
+    )
+    return out["choices"][0]["text"].strip()
+
+
+def stream_dual(
+    llm,
+    prompt: str,
+    want: str = "coding",
+    max_tokens: int = 128,
+    history_text: str = "",
+    doc_text: str = "",
+) -> Generator[str, None, None]:
+    """Yield completion tokens synchronously from a loaded Llama instance."""
+    full_prompt = build_prompt(
+        prompt, want=want, history_text=history_text, doc_text=doc_text
+    )
+    temp = 0.2 if want == "coding" else 0.4
+    stream = llm(
+        full_prompt,
+        max_tokens=max_tokens,
+        temperature=temp,
+        stop=["</s>", "<|end|>", "<|im_end|>"],
+        stream=True,
+    )
+    for chunk in stream:
+        tok = chunk["choices"][0].get("text", "")
+        if tok:
+            yield tok
+
+
+class DualModelManagerSafe:
+    """Thread-safe / coroutine-serialized dual GGUF manager for CPU Spaces."""
+
+    def __init__(self):
+        self.current = None
+        self.current_type: Optional[str] = None
+        self._gen_lock: Optional[asyncio.Lock] = None
+        self._active_ops: int = 0
+
+    @property
+    def gen_lock(self) -> asyncio.Lock:
+        """Lazily create the asyncio.Lock inside the running event loop."""
+        if self._gen_lock is None:
+            self._gen_lock = asyncio.Lock()
+        return self._gen_lock
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        """Backward-compatible alias sharing the single generation/load lock."""
+        return self.gen_lock
+
+    @property
+    def is_busy(self) -> bool:
+        """True whenever a load, swap, generation, stream, or warmup holds the lock."""
+        return self._active_ops > 0 or (
+            self._gen_lock is not None and self._gen_lock.locked()
+        )
+
+    def _get_path(self, want: str) -> str:
+        want_norm = "coding" if want == "coding" else "nontech"
+        repo, fname = MODELS[want_norm]
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        path = os.path.join(MODEL_DIR, fname)
+        if os.path.exists(path):
+            logger.info(f"Cache hit: skipping download for {fname}")
+            return path
+        from huggingface_hub import hf_hub_download
+
+        logger.info(f"Downloading {fname} from {repo} to {MODEL_DIR}...")
+        hf_hub_download(repo_id=repo, filename=fname, local_dir=MODEL_DIR)
+        return path
+
+    def _unload_current_sync(self) -> None:
+        """Close C++ handles before dropping references to prevent use-after-free."""
+        if self.current is None:
+            return
+        logger.info(f"Safe unload: closing '{self.current_type}' before swap")
+        close_fn = getattr(self.current, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as err:
+                logger.warning(f"Error closing Llama instance cleanly: {err}")
+        del self.current
+        self.current = None
+        self.current_type = None
+        gc.collect()
+
+    def _load_sync(self, want: str):
+        want_norm = "coding" if want == "coding" else "nontech"
+        if self.current is not None and self.current_type == want_norm:
+            return self.current
+
+        self._unload_current_sync()
+
+        path = self._get_path(want_norm)
+        from llama_cpp import Llama
+
+        threads = int(os.getenv("CPU_THREADS", str(min(4, os.cpu_count() or 4))))
+        self.current = Llama(
+            model_path=path,
+            n_ctx=2048,
+            n_threads=threads,
+            n_batch=128,
+            verbose=False,
+        )
+        self.current_type = want_norm
+        logger.info(
+            f"DualModel loaded safely: {want_norm} n_ctx=2048 n_batch=128 threads={threads}"
+        )
+        return self.current
+
+    async def get_model(self, want: str = "coding"):
+        """Return the loaded model, loading/swapping safely under _gen_lock."""
+        want_norm = "coding" if want == "coding" else "nontech"
+        if self.current is not None and self.current_type == want_norm:
+            return self.current
+        async with self.gen_lock:
+            self._active_ops += 1
+            try:
+                return await asyncio.to_thread(self._load_sync, want_norm)
+            finally:
+                self._active_ops = max(0, self._active_ops - 1)
+
+    async def generate_safe(
+        self,
+        want: str,
+        prompt: str,
+        max_tokens: int = 128,
+        history_text: str = "",
+        doc_text: str = "",
+    ) -> str:
+        """Load if needed and run generation strictly serialized under _gen_lock."""
+        async with self.gen_lock:
+            self._active_ops += 1
+            try:
+                llm = await asyncio.to_thread(self._load_sync, want)
+                return await asyncio.to_thread(
+                    generate_dual,
+                    llm,
+                    prompt,
+                    want,
+                    max_tokens,
+                    history_text,
+                    doc_text,
+                )
+            finally:
+                self._active_ops = max(0, self._active_ops - 1)
+
+    async def stream_safe(
+        self,
+        want: str,
+        prompt: str,
+        max_tokens: int = 128,
+        history_text: str = "",
+        doc_text: str = "",
+    ) -> AsyncGenerator[str, None]:
+        """Yield streamed tokens while holding _gen_lock for the entire stream."""
+        async with self.gen_lock:
+            self._active_ops += 1
+            try:
+                llm = await asyncio.to_thread(self._load_sync, want)
+                token_q: asyncio.Queue = asyncio.Queue()
+                loop = asyncio.get_running_loop()
+
+                def _producer():
+                    try:
+                        for tok in stream_dual(
+                            llm,
+                            prompt,
+                            want=want,
+                            max_tokens=max_tokens,
+                            history_text=history_text,
+                            doc_text=doc_text,
+                        ):
+                            loop.call_soon_threadsafe(token_q.put_nowait, tok)
+                    except Exception as prod_err:
+                        loop.call_soon_threadsafe(
+                            token_q.put_nowait, f"\n[Generation Error: {prod_err}]"
+                        )
+                    finally:
+                        loop.call_soon_threadsafe(token_q.put_nowait, None)
+
+                prod_future = loop.run_in_executor(None, _producer)
+                try:
+                    while True:
+                        tok = await token_q.get()
+                        if tok is None:
+                            break
+                        yield tok
+                finally:
+                    await prod_future
+            finally:
+                self._active_ops = max(0, self._active_ops - 1)
+
+    async def warm(self, want: str = "coding") -> bool:
+        """Run a 1-token warmup if idle; skip safely if an operation is already running."""
+        if self.is_busy:
+            logger.info("[WarmupSafe] Skipping warm tick: model is currently busy.")
+            return False
+        async with self.gen_lock:
+            self._active_ops += 1
+            try:
+                llm = await asyncio.to_thread(self._load_sync, want)
+                await asyncio.to_thread(
+                    llm,
+                    "Hi",
+                    max_tokens=1,
+                    temperature=0.0,
+                )
+                return True
+            finally:
+                self._active_ops = max(0, self._active_ops - 1)
+
+
+safe_dual_manager = DualModelManagerSafe()
+dual_manager = safe_dual_manager
+DualModelManager = DualModelManagerSafe
+
+__all__ = [
+    "MODEL_DIR",
+    "MODELS",
+    "DualModelManagerSafe",
+    "DualModelManager",
+    "safe_dual_manager",
+    "dual_manager",
+    "build_prompt",
+    "generate_dual",
+    "stream_dual",
+]

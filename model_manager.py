@@ -117,6 +117,12 @@ class ModelManager:
 
         if self.current_model is not None:
             logger.info(f"Unloading '{self.current_type}' from RAM to load '{want}'...")
+            close_fn = getattr(self.current_model, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as close_err:
+                    logger.warning(f"Error closing '{self.current_type}': {close_err}")
             del self.current_model
             self.current_model = None
             self.current_type = None

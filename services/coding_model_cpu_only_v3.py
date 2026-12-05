@@ -68,15 +68,15 @@ def get_coding_model():
             logger.info(f"Cache se - Download SKIP: {MODEL_FILE}")
 
         from llama_cpp import Llama
-        threads = int(os.getenv("CPU_THREADS", str(min(8, os.cpu_count() or 4))))
+        threads = int(os.getenv("CPU_THREADS", str(min(4, os.cpu_count() or 4))))
         _coding_llm = Llama(
             model_path=MODEL_PATH,
             n_ctx=2048,
             n_threads=threads,
-            n_batch=512,
+            n_batch=128,
             verbose=False,
         )
-        logger.info(f"Coding model V3 loaded: {MODEL_FILE} n_ctx=2048 n_batch=512 threads={threads}")
+        logger.info(f"Coding model V3 loaded: {MODEL_FILE} n_ctx=2048 n_batch=128 threads={threads}")
         return _coding_llm
 
 

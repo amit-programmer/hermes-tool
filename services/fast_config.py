@@ -3,8 +3,8 @@
 FAST_SETTINGS = {
     "single_model": "coding",  # Granite 3B coding model only, zero swap
     "cpu_only": True,  # Bypass HF Router 402 delay on coding queries
-    "n_threads": 8,
-    "n_batch": 512,  # Faster prompt eval on CPU (was 128)
+    "n_threads": 4,
+    "n_batch": 128,  # Safe CPU memory footprint to prevent Exit 139 (was 512)
     "n_ctx": 2048,  # Matches granite-3b-code n_ctx_train=2048 (was 4096)
     "max_tokens_chat": 128,
     "max_tokens_code": 128,

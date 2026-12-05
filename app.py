@@ -114,7 +114,12 @@ from services.fast_config import FAST_SETTINGS
 from services.fast_inference import generate_fast
 from services.security_middleware import is_blocked
 from services.auto_ping import keep_alive_loop
-from services.dual_model_manager import dual_manager, generate_dual, stream_dual
+from services.dual_model_manager_safe import (
+    dual_manager,
+    generate_dual,
+    safe_dual_manager,
+    stream_dual,
+)
 from services.warmup_fix_v4 import warmup_model_on_startup, keep_warm_loop
 from services.coding_model_cpu_only_v3 import (
     get_coding_model,
@@ -378,13 +383,13 @@ def generate_on_gpu_heavy(prompt_text: str, max_tokens: int = 500) -> str:
     if not HAS_LLAMA_CPP:
         return generate_on_cpu(prompt_text, "coding", max_tokens=max_tokens)
 
-    threads = min(8, os.cpu_count() or 4)
+    threads = min(4, os.cpu_count() or 4)
     gpu_model = Llama(
         model_path=coder_path,
         n_ctx=2048,
         n_gpu_layers=-1,
         n_threads=threads,
-        n_batch=512,
+        n_batch=128,
         verbose=False
     )
     result = gpu_model(prompt_text, max_tokens=max_tokens, stop=["<|im_end|>", "<|endoftext|>"])
@@ -450,9 +455,9 @@ async def _run_warmup():
             "model": "SanctumAI/granite-3b-code-instruct-GGUF" if warm_type == "coding" else "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
             "active_model_type": warm_type,
             "n_ctx": 2048,
-            "n_batch": 512,
+            "n_batch": 128,
             "backend": "Dual-Model V4 Warm Pool (CPU)",
-            "message": f"Model '{warm_type}' (n_ctx=2048, n_batch=512) is loaded and KV-warmed."
+            "message": f"Model '{warm_type}' (n_ctx=2048, n_batch=128) is loaded and KV-warmed."
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
@@ -546,12 +551,22 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
                     ans = await generate_on_zerogpu(msg, max_tokens=max(effective_max, 256))
                 except Exception as e:
                     logger.warning(f"ZeroGPU fallback to DualModel coding CPU: {e}")
-                    llm = await dual_manager.get_model("coding")
-                    ans = await asyncio.to_thread(generate_dual, llm, msg, "coding", effective_max, history_text, doc_text)
+                    ans = await safe_dual_manager.generate_safe(
+                        "coding",
+                        msg,
+                        max_tokens=effective_max,
+                        history_text=history_text,
+                        doc_text=doc_text,
+                    )
             else:
                 logger.info(f"Routing request to DualModel CPU (want={want}, route={route}, max_tokens={effective_max})...")
-                llm = await dual_manager.get_model(want)
-                ans = await asyncio.to_thread(generate_dual, llm, msg, want, effective_max, history_text, doc_text)
+                ans = await safe_dual_manager.generate_safe(
+                    want,
+                    msg,
+                    max_tokens=effective_max,
+                    history_text=history_text,
+                    doc_text=doc_text,
+                )
         except Exception as gen_err:
             logger.exception(f"Generation error: {gen_err}")
             ans = f"Model timeout / error ho gaya ({type(gen_err).__name__}: {str(gen_err)}). Dobara try karo ya chhota prompt bhejo."
@@ -662,26 +677,15 @@ async def chat_completions(req: ChatCompletionRequest):
                         yield f"data: {json.dumps(chunk)}\n\n"
                         await asyncio.sleep(0.005)
                 else:
-                    # True token-by-token Dual CPU streaming (Granite coding / Qwen nontech)
-                    llm = await dual_manager.get_model(want_peek)
-                    token_q: asyncio.Queue = asyncio.Queue()
-                    loop = asyncio.get_running_loop()
+                    # True token-by-token Dual CPU streaming serialized under _gen_lock
                     acc = []
-
-                    def _producer():
-                        try:
-                            for tok in stream_dual(llm, last_user_msg, want_peek, max_tokens=eff_max, history_text=history_text, doc_text=doc_text):
-                                loop.call_soon_threadsafe(token_q.put_nowait, tok)
-                        except Exception as prod_err:
-                            loop.call_soon_threadsafe(token_q.put_nowait, f"\n[Generation Error: {prod_err}]")
-                        finally:
-                            loop.call_soon_threadsafe(token_q.put_nowait, None)
-
-                    prod_future = loop.run_in_executor(None, _producer)
-                    while True:
-                        tok = await token_q.get()
-                        if tok is None:
-                            break
+                    async for tok in safe_dual_manager.stream_safe(
+                        want_peek,
+                        last_user_msg,
+                        max_tokens=eff_max,
+                        history_text=history_text,
+                        doc_text=doc_text,
+                    ):
                         acc.append(tok)
                         chunk = {
                             "id": completion_id,
@@ -695,7 +699,6 @@ async def chat_completions(req: ChatCompletionRequest):
                             }]
                         }
                         yield f"data: {json.dumps(chunk)}\n\n"
-                    await prod_future
 
                     full_text = sanitize_assistant_output("".join(acc))
                     if full_text:
