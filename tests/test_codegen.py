@@ -200,6 +200,90 @@ def test_safe_dual_manager_139_fix():
         else:
             sys.modules.pop("llama_cpp", None)
 
+def test_code_validator_and_continue():
+    from services.code_validator import (
+        check_brackets,
+        check_syntax,
+        is_code_truncated,
+        stitch_continuation,
+    )
+
+    assert check_brackets("const f = () => { return [1, '{']; };", lang="javascript")[0] is True
+    assert check_brackets("const f = () => { return 1;", lang="javascript")[0] is False
+
+    assert is_code_truncated("app.get('/', (req, res) => {\n  res.send('hi')", "express api") is True
+    assert is_code_truncated("app.get('/', (req, res) => {\n  res.send('hi');\n});", "express api") is False
+    assert is_code_truncated("def add(a, b):\n    return (a + b", "python function") is True
+    assert is_code_truncated("def add(a, b):\n    return a + b", "python function") is False
+
+    py_ok, py_err, py_lang = check_syntax("```python\ndef add(a, b):\n    return a + b\n```", "python")
+    assert py_ok is True and py_err is None and py_lang == "python"
+
+    py_bad, py_bad_err, _ = check_syntax("```python\ndef add(a, b)\n    return a + b\n```", "python")
+    assert py_bad is False and py_bad_err is not None
+
+    merged = stitch_continuation("```js\napp.get('/', (req, res) => {", "```js\n  res.send('ok');\n});\n```")
+    assert merged.endswith("```") and "res.send('ok');" in merged
+
+def test_verified_coding_autofix_and_stream_continue():
+    import asyncio
+    import types
+    from services.dual_model_manager_safe import DualModelManagerSafe
+
+    mgr = DualModelManagerSafe()
+    calls = []
+
+    class PipelineMockLlama:
+        def __init__(self, **kwargs):
+            pass
+
+        def close(self):
+            pass
+
+        def __call__(self, prompt, max_tokens=512, temperature=0.1, stop=None, stream=False, **kwargs):
+            calls.append(prompt)
+            if stream:
+                def _s():
+                    if len(calls) == 1:
+                        yield {"choices": [{"text": "```js\napp.get('/', () => {"}]}
+                    else:
+                        yield {"choices": [{"text": "  return 1;\n});\n```"}]}
+                return _s()
+            # 1st call: broken Python syntax + truncated; 2nd call: continuation still missing colon; 3rd call: autofix valid Python
+            if "continue" in prompt.lower():
+                return {"choices": [{"text": "    return a + b\n```"}]}
+            if "ye error aa raha hai" in prompt.lower():
+                return {"choices": [{"text": "```python\ndef add(a, b):\n    return a + b\n```"}]}
+            return {"choices": [{"text": "```python\ndef add(a, b)\n"}]}
+
+    fake_llama_mod = types.ModuleType("llama_cpp")
+    fake_llama_mod.Llama = PipelineMockLlama
+    prev_mod = sys.modules.get("llama_cpp")
+    sys.modules["llama_cpp"] = fake_llama_mod
+    mgr._get_path = lambda want: f"/tmp/{want}.gguf"
+
+    async def _run():
+        # Stream should auto-continue when truncated
+        stream_parts = []
+        async for tok in mgr.stream_verified_safe("coding", "express route"):
+            stream_parts.append(tok)
+        joined_stream = "".join(stream_parts)
+        assert "return 1;" in joined_stream and "});" in joined_stream
+
+        # Non-stream should auto-continue + py_compile auto-fix
+        calls.clear()
+        fixed_py = await mgr.generate_verified_coding("python add function")
+        assert "def add(a, b):" in fixed_py
+        assert len(calls) == 3  # initial + auto-continue + py_compile auto-fix
+
+    try:
+        asyncio.run(_run())
+    finally:
+        if prev_mod is not None:
+            sys.modules["llama_cpp"] = prev_mod
+        else:
+            sys.modules.pop("llama_cpp", None)
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -214,4 +298,6 @@ if __name__ == '__main__':
     test_coding_model_only()
     test_dual_model_manager()
     test_safe_dual_manager_139_fix()
+    test_code_validator_and_continue()
+    test_verified_coding_autofix_and_stream_continue()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

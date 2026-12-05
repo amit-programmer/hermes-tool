@@ -3,6 +3,7 @@ import hashlib
 import asyncio
 import logging
 from pathlib import Path
+from services.code_validator import check_syntax
 from services.guardrails import check_code
 from services.fast_config import FAST_SETTINGS
 from services.fast_inference import generate_fast
@@ -112,6 +113,9 @@ async def generate_code(req, request_id, model_manager):
                     )
                     raw = out['choices'][0]['message']['content']
                     issues = check_code(raw)
+                    syntax_ok, syntax_err, _ = check_syntax(raw, prompt=prompt, lang_hint=lang)
+                    if not syntax_ok and syntax_err:
+                        issues.append(f"Syntax error: {syntax_err}")
                     if issues:
                         raw = raw + f"\n\n# Guardrail: {','.join(issues)} - fix karke dobara check karo"
                     data = {'code': raw, 'language': lang, 'guardrail_issues': issues}

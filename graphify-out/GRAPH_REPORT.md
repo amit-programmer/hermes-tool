@@ -1,17 +1,17 @@
 # Graph Report - hermes-tool  (2026-12-05)
 
 ## Corpus Check
-- 49 files · ~26,363 words
+- 51 files · ~28,582 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 3 file(s) not represented in the graph (top: (none) 2, .example 1)
 
 ## Summary
-- 540 nodes · 958 edges · 39 communities (21 shown, 18 thin omitted)
-- Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 51 edges (avg confidence: 0.91)
+- 583 nodes · 1060 edges · 45 communities (27 shown, 18 thin omitted)
+- Extraction: 94% EXTRACTED · 6% INFERRED · 0% AMBIGUOUS · INFERRED: 64 edges (avg confidence: 0.91)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `1df08ecd`
+- Built from commit: `c829711b`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -27,7 +27,7 @@
 - client_example.py
 - PinnedDocRef
 - steps
-- handle_chat
+- coding_model_cpu_only_v3.py
 - block_scan
 - LazyQueue
 - chat_upload_and_complete
@@ -38,7 +38,7 @@
 - MANUAL_CHECKLIST.md
 - FAST MODE - Response Fast Karne Ka Tarika (Bina Problem Ke)
 - PinnedDocs
-- format_dataframe_to_markdown
+- dual_model_manager_safe.py
 - HfFolder
 - ChatMessage
 - Cutoff + Speed + Quality Fix (V5)
@@ -49,43 +49,49 @@
 - CPU ONLY FAST FIX - 326s -> 40-60s (CPU Limit & Exact Fixes)
 - DUAL MODEL BEST ARCHITECTURE - Coding + Non-tech Alag-Alag - CPU Only
 - delete_session_memory
+- codegen_service.py
+- handle_chat
+- get
+- cache_manager.py
+- identify_message
+- construct_chatml_prompt
 
 ## God Nodes (most connected - your core abstractions)
-1. `SessionState` - 21 edges
-2. `handle_chat()` - 20 edges
-3. `DualModelManagerSafe` - 17 edges
-4. `chat_upload_and_complete()` - 15 edges
-5. `chat_completions()` - 14 edges
-6. `get()` - 14 edges
-7. `extract_content_from_file()` - 12 edges
-8. `PinnedDocRef` - 12 edges
-9. `generate_code()` - 12 edges
-10. `Implemented Fixes` - 12 edges
+1. `handle_chat()` - 21 edges
+2. `DualModelManagerSafe` - 21 edges
+3. `SessionState` - 21 edges
+4. `check_syntax()` - 18 edges
+5. `chat_completions()` - 15 edges
+6. `chat_upload_and_complete()` - 15 edges
+7. `Components Added & Updated` - 15 edges
+8. `get()` - 14 edges
+9. `generate_code()` - 14 edges
+10. `extract_content_from_file()` - 12 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `3. V3 Fixes Jo Implement Kiye Gaye` --references--> `build_cpu_prompt()`  [INFERRED]
   CPU_ONLY_FAST_FIX.md → services/coding_model_cpu_only_v3.py
 - `1. Sahi Kaam (Correctness & Input Validation)` --references--> `_validate()`  [INFERRED]
   .ai-rules.md → services/codegen_service.py
+- `Components Added & Updated` --references--> `generate_code()`  [INFERRED]
+  FINAL_CODING_FLOW_FIX.md → services/codegen_service.py
 - `2. Security (Zero Compromise)` --references--> `mask_sensitive()`  [INFERRED]
   .ai-rules.md → services/guardrails.py
 - `Implemented Fixes` --references--> `keep_warm_loop()`  [INFERRED]
   FIX_EXIT_139_SEGFAULT.md → services/warmup_fix_v4.py
-- `Why Exit Code 139 Occurred` --references--> `close()`  [INFERRED]
-  FIX_EXIT_139_SEGFAULT.md → tests/test_codegen.py
 
 ## Import Cycles
 - None detected.
 
-## Communities (39 total, 18 thin omitted)
+## Communities (45 total, 18 thin omitted)
 
 ### Community 0 - "generate_on_gpu_heavy"
-Cohesion: 0.22
-Nodes (4): enforce_context_budget(), generate_on_gpu_heavy(), stream_on_cpu(), _zerogpu_startup()
+Cohesion: 0.18
+Nodes (5): enforce_context_budget(), generate_on_gpu_heavy(), generate_on_zerogpu(), stream_on_cpu(), _zerogpu_startup()
 
 ### Community 1 - "app.py"
-Cohesion: 0.12
-Nodes (12): 2. Security (Zero Compromise), ChatCompletionRequest, _check_auth(), _check_rate(), CodeGenRequest, DirectChatRequest, generate_code_endpoint(), gradio_chat_fn() (+4 more)
+Cohesion: 0.13
+Nodes (10): 2. Security (Zero Compromise), ChatCompletionRequest, _check_auth(), _check_rate(), CodeGenRequest, DirectChatRequest, generate_code_endpoint(), health_check() (+2 more)
 
 ### Community 2 - "big_file_handler.py"
 Cohesion: 0.16
@@ -97,11 +103,11 @@ Nodes (22): spaces, 1. 4-Bit NF4 Quantization (~70% Memory Reduction), 1. Chat C
 
 ### Community 5 - "DualModelManagerSafe"
 Cohesion: 0.06
-Nodes (15): Exit Code 139 (SIGSEGV) Fix — Safe Dual Model Manager, Implemented Fixes, Why Exit Code 139 Occurred, build_prompt(), DualModelManagerSafe, _producer(), generate_dual(), stream_dual() (+7 more)
+Nodes (10): Exit Code 139 (SIGSEGV) Fix — Safe Dual Model Manager, Implemented Fixes, Why Exit Code 139 Occurred, DualModelManagerSafe, _producer(), test_safe_dual_manager_139_fix(), __call__(), _run() (+2 more)
 
 ### Community 6 - "test_codegen.py"
-Cohesion: 0.06
-Nodes (31): 1. Sahi Kaam (Correctness & Input Validation), 3. Error Handling & Resilience, 4. Performance & Caching, 5. Code Quality & Modularity, 6. Testing & Guardrails, 7. Structured Logging & Observability, 8. Configuration & CI/CD, Production AI Rules - Somi Code Generation Standards (+23 more)
+Cohesion: 0.09
+Nodes (24): 1. Sahi Kaam (Correctness & Input Validation), 3. Error Handling & Resilience, 4. Performance & Caching, 5. Code Quality & Modularity, 6. Testing & Guardrails, 7. Structured Logging & Observability, 8. Configuration & CI/CD, Production AI Rules - Somi Code Generation Standards (+16 more)
 
 ### Community 8 - "client_example.py"
 Cohesion: 0.35
@@ -111,21 +117,21 @@ Nodes (8): get_client_headers(), print_separator(), resolve_gateway_url(), test_
 Cohesion: 0.12
 Nodes (16): jobs, test, name, on, pull_request, push, branches, branches (+8 more)
 
-### Community 11 - "handle_chat"
-Cohesion: 0.06
-Nodes (29): chat_completions(), event_generator(), direct_chat_endpoint(), generate_on_zerogpu(), get_session_memory(), handle_chat(), list_active_sessions(), list_models() (+21 more)
+### Community 11 - "coding_model_cpu_only_v3.py"
+Cohesion: 0.19
+Nodes (9): handle_coding_direct_cpu(), build_cpu_prompt(), generate_code(), _get_async_lock(), get_coding_model(), get_coding_model_cpu(), is_coding(), stream_code_cpu() (+1 more)
 
 ### Community 12 - "block_scan"
 Cohesion: 0.25
 Nodes (3): all_exception_handler(), block_scan(), root_view()
 
 ### Community 14 - "chat_upload_and_complete"
-Cohesion: 0.16
-Nodes (9): chat_upload_and_complete(), _local_caller(), construct_chatml_prompt(), extract_file_endpoint(), generate_on_cpu(), get_default_system_prompt(), Message, save_to_cache() (+1 more)
+Cohesion: 0.20
+Nodes (8): chat_upload_and_complete(), _local_caller(), extract_file_endpoint(), generate_on_cpu(), warmup_post(), get_from_cache(), save_to_cache(), check_file()
 
 ### Community 15 - "extract_content_from_file"
-Cohesion: 0.22
-Nodes (10): decode_text_bytes(), extract_content_from_file(), extract_image(), extract_pdf(), extract_powerpoint(), extract_spreadsheet(), extract_text_code(), extract_word() (+2 more)
+Cohesion: 0.17
+Nodes (11): decode_text_bytes(), extract_content_from_file(), extract_image(), extract_pdf(), extract_powerpoint(), extract_spreadsheet(), extract_text_code(), extract_word() (+3 more)
 
 ### Community 17 - "RouteResult"
 Cohesion: 0.17
@@ -138,6 +144,10 @@ Nodes (5): AI-Generated Lagta Hai - Ye MAT Karo:, Existing UI Protection:, EXIST
 ### Community 24 - "FAST MODE - Response Fast Karne Ka Tarika (Bina Problem Ke)"
 Cohesion: 0.29
 Nodes (6): AGAR PHIR BHI SLOW LAGE TOH:, DAILY WORKFLOW:, EXPECTED TIME AB:, FAST MODE - Response Fast Karne Ka Tarika (Bina Problem Ke), FIX - 4 Rule:, KYU LATE HAI? 3 Wajah:
+
+### Community 26 - "dual_model_manager_safe.py"
+Cohesion: 0.07
+Nodes (20): Components Added & Updated, Final Coding Flow Fix — 8-Point Complete Pipeline, Implemented Pipeline, check_brackets(), check_syntax(), detect_language(), extract_code_block(), is_code_truncated() (+12 more)
 
 ### Community 29 - "Cutoff + Speed + Quality Fix (V5)"
 Cohesion: 0.50
@@ -163,6 +173,26 @@ Nodes (4): 1. 326s / 389s Kyu Aa Raha Tha?, 2. CPU Ka Asli Limit, 3. V3 Fixes Jo
 Cohesion: 0.40
 Nodes (4): ARCHITECTURE - 5 Layer, Dual Model, CPU Only:, DUAL MODEL BEST ARCHITECTURE - Coding + Non-tech Alag-Alag - CPU Only, EXPECTED TIME DUAL MODE CPU:, MODELS:
 
+### Community 39 - "codegen_service.py"
+Cohesion: 0.12
+Nodes (7): CodeGenRequest, handle_generate_code(), generate_code(), generate_fast(), MockModel, MockModelManager, run_async_tests()
+
+### Community 40 - "handle_chat"
+Cohesion: 0.19
+Nodes (9): chat_completions(), event_generator(), gradio_chat_fn(), handle_chat(), sanitize_assistant_output(), resolve_max_tokens(), SETUP ORDER - Pehle Coding, Phir Non-tech, STEP 1 - CODING SETUP (Already Active): (+1 more)
+
+### Community 41 - "get"
+Cohesion: 0.20
+Nodes (5): get_session_memory(), list_active_sessions(), list_models(), serve_example_human_page(), get()
+
+### Community 43 - "identify_message"
+Cohesion: 0.33
+Nodes (3): direct_chat_endpoint(), has(), identify_message()
+
+### Community 44 - "construct_chatml_prompt"
+Cohesion: 0.40
+Nodes (3): construct_chatml_prompt(), get_default_system_prompt(), Message
+
 ## Knowledge Gaps
 - **18 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -170,16 +200,16 @@ Nodes (4): ARCHITECTURE - 5 Layer, Dual Model, CPU Only:, DUAL MODEL BEST ARCHIT
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `SessionState` connect `SessionState` to `app.py`, `SessionMemoryStore`, `PinnedDocRef`, `session_memory.py`, `PinnedDocs`, `ChatMessage`, `.touch`?**
-  _High betweenness centrality (0.119) - this node is a cross-community bridge._
+  _High betweenness centrality (0.109) - this node is a cross-community bridge._
+- **Are the 5 inferred relationships involving `handle_chat()` (e.g. with `BEST ARCHITECTURE V4 - CPU Only, First Bhi Fast:` and `ARCHITECTURE - 5 Layer, Dual Model, CPU Only:`) actually correct?**
+  _`handle_chat()` has 5 INFERRED edges - model-reasoned connections that need verification._
+- **Should `app.py` be split into smaller, more focused modules?**
+  _Cohesion score 0.13333333333333333 - nodes in this community are weakly interconnected._
+- **Why does `spaces` connect `⚡ Hermes-3 8B Standalone AI Server & Somi Co-Founder Engine` to `app.py`?**
+  _High betweenness centrality (0.072) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `SessionState` (e.g. with `ChatMemory` and `ChatMessage`) actually correct?**
   _`SessionState` has 4 INFERRED edges - model-reasoned connections that need verification._
-- **Should `app.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.1225296442687747 - nodes in this community are weakly interconnected._
-- **Why does `spaces` connect `⚡ Hermes-3 8B Standalone AI Server & Somi Co-Founder Engine` to `app.py`?**
-  _High betweenness centrality (0.076) - this node is a cross-community bridge._
-- **Are the 4 inferred relationships involving `handle_chat()` (e.g. with `BEST ARCHITECTURE V4 - CPU Only, First Bhi Fast:` and `ARCHITECTURE - 5 Layer, Dual Model, CPU Only:`) actually correct?**
-  _`handle_chat()` has 4 INFERRED edges - model-reasoned connections that need verification._
 - **Should `⚡ Hermes-3 8B Standalone AI Server & Somi Co-Founder Engine` be split into smaller, more focused modules?**
   _Cohesion score 0.08 - nodes in this community are weakly interconnected._
-- **Should `DualModelManagerSafe` be split into smaller, more focused modules?**
-  _Cohesion score 0.059506531204644414 - nodes in this community are weakly interconnected._
+- **Are the 2 inferred relationships involving `check_syntax()` (e.g. with `Components Added & Updated` and `.generate_verified_coding()`) actually correct?**
+  _`check_syntax()` has 2 INFERRED edges - model-reasoned connections that need verification._

@@ -10,7 +10,7 @@
   "8": "client_example.py",
   "9": "PinnedDocRef",
   "10": "steps",
-  "11": "handle_chat",
+  "11": "coding_model_cpu_only_v3.py",
   "12": "block_scan",
   "13": "LazyQueue",
   "14": "chat_upload_and_complete",
@@ -25,7 +25,7 @@
   "23": "__init__.py",
   "24": "FAST MODE - Response Fast Karne Ka Tarika (Bina Problem Ke)",
   "25": "PinnedDocs",
-  "26": "format_dataframe_to_markdown",
+  "26": "dual_model_manager_safe.py",
   "27": "HfFolder",
   "28": "ChatMessage",
   "29": "Cutoff + Speed + Quality Fix (V5)",
@@ -37,5 +37,11 @@
   "35": "CPU ONLY FAST FIX - 326s -> 40-60s (CPU Limit & Exact Fixes)",
   "36": "DUAL MODEL BEST ARCHITECTURE - Coding + Non-tech Alag-Alag - CPU Only",
   "37": "security_check.py",
-  "38": "delete_session_memory"
+  "38": "delete_session_memory",
+  "39": "codegen_service.py",
+  "40": "handle_chat",
+  "41": "get",
+  "42": "cache_manager.py",
+  "43": "identify_message",
+  "44": "construct_chatml_prompt"
 }

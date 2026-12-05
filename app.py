@@ -552,8 +552,7 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
                     ans = await generate_on_zerogpu(msg, max_tokens=max(effective_max, 256))
                 except Exception as e:
                     logger.warning(f"ZeroGPU fallback to DualModel coding CPU: {e}")
-                    ans = await safe_dual_manager.generate_safe(
-                        "coding",
+                    ans = await safe_dual_manager.generate_verified_coding(
                         msg,
                         max_tokens=effective_max,
                         history_text=history_text,
@@ -561,13 +560,21 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
                     )
             else:
                 logger.info(f"Routing request to DualModel CPU (want={want}, route={route}, max_tokens={effective_max})...")
-                ans = await safe_dual_manager.generate_safe(
-                    want,
-                    msg,
-                    max_tokens=effective_max,
-                    history_text=history_text,
-                    doc_text=doc_text,
-                )
+                if want == "coding":
+                    ans = await safe_dual_manager.generate_verified_coding(
+                        msg,
+                        max_tokens=effective_max,
+                        history_text=history_text,
+                        doc_text=doc_text,
+                    )
+                else:
+                    ans = await safe_dual_manager.generate_safe(
+                        want,
+                        msg,
+                        max_tokens=effective_max,
+                        history_text=history_text,
+                        doc_text=doc_text,
+                    )
         except Exception as gen_err:
             logger.exception(f"Generation error: {gen_err}")
             ans = f"Model timeout / error ho gaya ({type(gen_err).__name__}: {str(gen_err)}). Dobara try karo ya chhota prompt bhejo."
@@ -678,9 +685,9 @@ async def chat_completions(req: ChatCompletionRequest):
                         yield f"data: {json.dumps(chunk)}\n\n"
                         await asyncio.sleep(0.005)
                 else:
-                    # True token-by-token Dual CPU streaming serialized under _gen_lock
+                    # True token-by-token Dual CPU streaming serialized under _gen_lock (with auto-continue)
                     acc = []
-                    async for tok in safe_dual_manager.stream_safe(
+                    async for tok in safe_dual_manager.stream_verified_safe(
                         want_peek,
                         last_user_msg,
                         max_tokens=eff_max,

@@ -1,8 +1,8 @@
 {
   "app.py": {
-    "mtime": 1796486298.817154,
-    "seen": 1796487401.2114751,
-    "ast_hash": "d6c6e2ee526a2c43290fa5f357ec460b",
+    "mtime": 1796488125.2027206,
+    "seen": 1796488320.7997882,
+    "ast_hash": "73661072c7d241f4065d957dd8d41e37",
     "semantic_hash": ""
   },
   "big_file_handler.py": {
@@ -102,9 +102,9 @@
     "semantic_hash": ""
   },
   "services/codegen_service.py": {
-    "mtime": 1796312310.8411741,
-    "seen": 1796312871.6737664,
-    "ast_hash": "dee38a0a96686ef909ef84f3901f007b",
+    "mtime": 1796488128.2950876,
+    "seen": 1796488320.7997882,
+    "ast_hash": "f4f5509bf15d6f42cb664551c09dc27e",
     "semantic_hash": ""
   },
   "services/frontend_guard.py": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "tests/test_codegen.py": {
-    "mtime": 1796486377.205107,
-    "seen": 1796487401.2114751,
-    "ast_hash": "b5d3406f4d21c0025a51d7c8001dc895",
+    "mtime": 1796488176.1827884,
+    "seen": 1796488320.7997882,
+    "ast_hash": "6bd707f9b30e808792d84d8242fd49bb",
     "semantic_hash": ""
   },
   "tests/test_codegen_service.py": {
@@ -288,9 +288,9 @@
     "semantic_hash": ""
   },
   "services/dual_model_manager_safe.py": {
-    "mtime": 1796486289.2723138,
-    "seen": 1796487401.2114751,
-    "ast_hash": "c8444753934e09661913ee0b4a9ba29d",
+    "mtime": 1796488111.3295698,
+    "seen": 1796488320.7997882,
+    "ast_hash": "530960ac73d8a6a033cdfd2800eddfea",
     "semantic_hash": ""
   },
   "FIX_EXIT_139_SEGFAULT.md": {
@@ -300,15 +300,27 @@
     "semantic_hash": ""
   },
   "services/fix_cutoff_speed_quality.py": {
-    "mtime": 1796486212.6014426,
-    "seen": 1796487401.2114751,
-    "ast_hash": "ac0b70ac2dfd806f9a9256adcecd8ea8",
+    "mtime": 1796488083.709274,
+    "seen": 1796488320.7997882,
+    "ast_hash": "e35ed10d931b029a7747a277f2635b2a",
     "semantic_hash": ""
   },
   "FIX_CUTOFF_SPEED_QUALITY.md": {
     "mtime": 1796486211.7682512,
     "seen": 1796487401.2114751,
     "ast_hash": "5ad82319c48761aff27c103b9fcc880e",
+    "semantic_hash": ""
+  },
+  "services/code_validator.py": {
+    "mtime": 1796487956.196578,
+    "seen": 1796488320.7997882,
+    "ast_hash": "5f5e8285b0cacb4ff3d12de755c2ff80",
+    "semantic_hash": ""
+  },
+  "FINAL_CODING_FLOW_FIX.md": {
+    "mtime": 1796487973.4117694,
+    "seen": 1796488320.800302,
+    "ast_hash": "20a8ec227683489d2a64b02227887264",
     "semantic_hash": ""
   }
 }
