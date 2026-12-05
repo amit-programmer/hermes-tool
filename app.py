@@ -120,6 +120,7 @@ from services.dual_model_manager_safe import (
     safe_dual_manager,
     stream_dual,
 )
+from services.big_code_engine import is_big_code_request, run_big_code_workflow
 from services.fix_cutoff_speed_quality import resolve_max_tokens
 from services.warmup_fix_v4 import warmup_model_on_startup, keep_warm_loop
 from services.coding_model_cpu_only_v3 import (
@@ -561,12 +562,17 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
             else:
                 logger.info(f"Routing request to DualModel CPU (want={want}, route={route}, max_tokens={effective_max})...")
                 if want == "coding":
-                    ans = await safe_dual_manager.generate_verified_coding(
-                        msg,
-                        max_tokens=effective_max,
-                        history_text=history_text,
-                        doc_text=doc_text,
-                    )
+                    if is_big_code_request(msg):
+                        logger.info("Routing Big Code multi-file project request through 5-Step Big Code Engine...")
+                        proj = await run_big_code_workflow(msg, safe_dual_manager)
+                        ans = proj["markdown"]
+                    else:
+                        ans = await safe_dual_manager.generate_verified_coding(
+                            msg,
+                            max_tokens=effective_max,
+                            history_text=history_text,
+                            doc_text=doc_text,
+                        )
                 else:
                     ans = await safe_dual_manager.generate_safe(
                         want,
@@ -648,6 +654,7 @@ async def chat_completions(req: ChatCompletionRequest):
         is_fast_path = (
             route_peek in ("greeting", "identity")
             or cache_manager.has(scoped_peek)
+            or (want_peek == "coding" and is_big_code_request(last_user_msg))
         )
 
         async def event_generator():
@@ -845,6 +852,25 @@ async def generate_code_endpoint(req: Request, body: CodeGenRequest, authorizati
     result = await generate_code(body.model_dump(), request_id, active_mgr)
     result['pagination'] = {'limit': body.limit, 'offset': body.offset}
     return JSONResponse(result, status_code=200 if result.get('ok') else 400)
+
+
+class BigCodeRequest(BaseModel):
+    prompt: str = Field(..., min_length=5, max_length=8000)
+    max_files: int = Field(default=7, ge=2, le=10)
+
+
+@app.post('/v1/big-code')
+async def big_code_endpoint(req: Request, body: BigCodeRequest, authorization: Optional[str] = Header(None)):
+    """5-Step Big Code + Universal Engine endpoint: Plan -> Per-file + 1-line summaries -> Verify & Wire."""
+    request_id = f"big_{uuid.uuid4().hex[:8]}"
+    if not _check_auth(authorization, None):
+        return JSONResponse({'ok': False, 'error_code': 'UNAUTHORIZED', 'message': 'Login chahiye', 'request_id': request_id}, status_code=401)
+    ip = req.client.host if req.client else 'unknown'
+    if not _check_rate(ip):
+        return JSONResponse({'ok': False, 'error_code': 'RATE_LIMIT', 'message': 'Thoda slow karo', 'request_id': request_id}, status_code=429)
+    proj = await run_big_code_workflow(body.prompt, safe_dual_manager, max_files=body.max_files)
+    proj['request_id'] = request_id
+    return JSONResponse(proj, status_code=200)
 
 @app.get('/example-human-page', response_class=HTMLResponse)
 async def serve_example_human_page():

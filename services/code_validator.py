@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 from typing import Optional, Tuple
 
+from services.universal_code_templates import detect_target_language
+
 _FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
 _OPEN_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*)$", re.DOTALL)
 
@@ -43,47 +45,26 @@ def extract_code_block(text: str) -> Tuple[str, Optional[str], bool]:
 
 
 def detect_language(code: str, prompt: str = "", lang_hint: Optional[str] = None) -> str:
-    """Detect whether code is python, javascript, or typescript."""
-    hint = (lang_hint or "").strip().lower()
-    if hint in ("py", "python"):
-        return "python"
-    if hint in ("js", "javascript", "node", "nodejs", "mjs", "cjs", "jsx"):
-        return "javascript"
-    if hint in ("ts", "typescript", "tsx"):
-        return "typescript"
+    """Detect whether code is python, javascript, typescript, java, go, or php."""
+    template_lang = detect_target_language(prompt=prompt, lang_hint=lang_hint)
+    if template_lang != "universal":
+        return template_lang
 
     combined = f"{prompt}\n{code}".lower()
-    js_markers = (
-        "express",
-        "node ",
-        "mongoose",
-        "app.get(",
-        "app.post(",
-        "app.listen(",
-        "const ",
-        "let ",
-        "export default",
-        "module.exports",
-        "console.log",
-        "=>",
-    )
-    py_markers = (
-        "def ",
-        "fastapi",
-        "flask",
-        "import asyncio",
-        "if __name__",
-        "elif ",
-        "print(",
-        "python",
-    )
-    js_score = sum(1 for m in js_markers if m in combined)
-    py_score = sum(1 for m in py_markers if m in combined)
-
-    if py_score > js_score:
-        return "python"
-    if js_score > 0:
-        return "javascript"
+    markers = {
+        "java": ("public class ", "system.out.println", "@restcontroller", "@springbootapplication"),
+        "go": ("package main", "func main(", "fmt.println", "net/http"),
+        "php": ("<?php", "namespace app\\", "illuminate\\"),
+        "javascript": ("express", "app.get(", "app.post(", "app.listen(", "const ", "export default", "=>"),
+        "python": ("def ", "fastapi", "flask", "if __name__", "elif ", "print("),
+    }
+    scores = {
+        lang: sum(1 for m in pats if m in combined)
+        for lang, pats in markers.items()
+    }
+    best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
+    if best_score > 0:
+        return best_lang
     return "unknown"
 
 
@@ -186,18 +167,49 @@ def is_code_truncated(text: str, prompt: str = "", lang_hint: Optional[str] = No
     if any(last_line.endswith(suf) for suf in dangling_suffixes):
         return True
 
-    if lang in ("javascript", "typescript"):
-        if not any(last_line.endswith(ok) for ok in ("}", ";", ")", "`", "'", '"', "*/")):
+    if lang in ("javascript", "typescript", "java", "go", "php"):
+        if not any(last_line.endswith(ok) for ok in ("}", ";", ")", "`", "'", '"', "*/", "?>")):
             return True
 
     return False
+
+
+def _run_syntax_cmd(
+    code: str, suffix: str, cmd_args: list[str], timeout: int = 5
+) -> Optional[Tuple[bool, Optional[str]]]:
+    """Run an external syntax checker on a temp file; returns None if execution failed."""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=suffix, encoding="utf-8", delete=False
+        ) as tmp:
+            tmp.write(code)
+            tmp_path = tmp.name
+        proc = subprocess.run(
+            [*cmd_args, tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            err_txt = (proc.stderr or proc.stdout or "Syntax check failed").strip()
+            return False, err_txt[:400]
+        return True, None
+    except Exception:
+        return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def check_syntax(
     text: str, prompt: str = "", lang_hint: Optional[str] = None
 ) -> Tuple[bool, Optional[str], str]:
     """
-    Validate code syntax with bracket check + py_compile (Python) or node --check (JS).
+    Validate code syntax with bracket check + py_compile / node --check / javac / php -l / gofmt.
     Returns (is_valid, error_message, detected_language).
     """
     code, fence_lang, has_unclosed_fence = extract_code_block(text)
@@ -236,32 +248,48 @@ def check_syntax(
         node_bin = shutil.which("node")
         if node_bin:
             is_esm = bool(re.search(r"^\s*(import|export)\s+", code, re.MULTILINE))
-            suffix = ".mjs" if is_esm else ".js"
-            tmp_path = None
+            res = _run_syntax_cmd(code, ".mjs" if is_esm else ".js", [node_bin, "--check"])
+            if res is not None:
+                return res[0], res[1], lang
+
+    if lang == "java":
+        javac_bin = shutil.which("javac")
+        if javac_bin:
+            cls_match = re.search(r"\bpublic\s+class\s+([A-Za-z_][A-Za-z0-9_]*)", code)
+            fname = f"{cls_match.group(1)}.java" if cls_match else "Main.java"
+            tmp_dir = tempfile.mkdtemp(prefix="somi_java_")
+            tmp_path = os.path.join(tmp_dir, fname)
             try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w", suffix=suffix, encoding="utf-8", delete=False
-                ) as tmp:
+                with open(tmp_path, "w", encoding="utf-8") as tmp:
                     tmp.write(code)
-                    tmp_path = tmp.name
                 proc = subprocess.run(
-                    [node_bin, "--check", tmp_path],
+                    [javac_bin, "-Xlint:none", tmp_path],
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=10,
                 )
                 if proc.returncode != 0:
-                    err_txt = (proc.stderr or proc.stdout or "JavaScript syntax error").strip()
+                    err_txt = (proc.stderr or proc.stdout or "Java compile error").strip()
                     return False, err_txt[:400], lang
                 return True, None, lang
             except Exception:
                 pass
             finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if lang == "php":
+        php_bin = shutil.which("php")
+        if php_bin:
+            res = _run_syntax_cmd(code, ".php", [php_bin, "-l"])
+            if res is not None:
+                return res[0], res[1], lang
+
+    if lang == "go":
+        gofmt_bin = shutil.which("gofmt")
+        if gofmt_bin:
+            res = _run_syntax_cmd(code, ".go", [gofmt_bin, "-e"])
+            if res is not None:
+                return res[0], res[1], lang
 
     return True, None, lang
 

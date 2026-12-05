@@ -284,6 +284,77 @@ def test_verified_coding_autofix_and_stream_continue():
         else:
             sys.modules.pop("llama_cpp", None)
 
+def test_universal_templates_and_validators():
+    from services.universal_code_templates import (
+        detect_target_language,
+        get_universal_coding_system_prompt,
+    )
+    from services.code_validator import check_syntax
+
+    assert detect_target_language("Flask REST login API") == "python"
+    assert detect_target_language("Express Node 20 ESM API") == "javascript"
+    assert detect_target_language("Spring Boot REST controller", "UserController.java") == "java"
+    assert detect_target_language("Golang HTTP handler", "main.go") == "go"
+    assert detect_target_language("Laravel auth controller", "AuthController.php") == "php"
+
+    assert "Python 3.11" in get_universal_coding_system_prompt("Flask API")
+    assert "Node 20" in get_universal_coding_system_prompt("Express API")
+    assert "Java 17" in get_universal_coding_system_prompt("Java Spring Boot API")
+    assert "Go 1.22" in get_universal_coding_system_prompt("Golang server")
+    assert "PHP 8.2" in get_universal_coding_system_prompt("Laravel routes")
+
+    java_bad, java_err, java_lang = check_syntax("public class A { void f() { ", "Java", lang_hint="java")
+    assert java_lang == "java" and java_bad is False and "Unclosed brackets" in java_err
+
+def test_big_code_engine_5_steps():
+    import asyncio
+    from services.big_code_engine import (
+        is_big_code_request,
+        parse_file_plan,
+        run_big_code_workflow,
+    )
+
+    assert is_big_code_request("Mujhe e-commerce project chahiye, Node + Express + MongoDB, big code") is True
+    assert is_big_code_request("Create Express + MongoDB + JWT auth + React frontend") is True
+    assert is_big_code_request("Create Express hello world API, Node 20") is False
+
+    # Verify entrypoint automatically moves to LAST
+    parsed = parse_file_plan(
+        "1. server.js - Main Express app\n2. config/db.js - MongoDB connect\n3. models/User.js - User schema"
+    )
+    assert [p["path"] for p in parsed] == ["config/db.js", "models/User.js", "server.js"]
+
+    seen_prompts = []
+
+    class FakeManager:
+        async def generate_raw_safe(self, want, raw_prompt, max_tokens=180):
+            return (
+                "1. config/db.js - Connect MongoDB\n"
+                "2. server.js - Main Express server wiring db\n"
+                "3. models/User.js - User schema with bcrypt\n"
+            )
+
+        async def generate_verified_coding(
+            self, prompt, max_tokens=512, history_text="", doc_text="", raw_prompt_override=None, lang_hint=None
+        ):
+            seen_prompts.append(raw_prompt_override or prompt)
+            if "config/db.js" in prompt:
+                return "export async function connectDB() {\n  return true;\n}"
+            if "models/User.js" in prompt:
+                return "export const UserSchema = { name: String };"
+            return "import { connectDB } from './config/db.js';\nconnectDB();"
+
+    res = asyncio.run(
+        run_big_code_workflow("E-commerce API, Node + Express + MongoDB, big code", FakeManager())
+    )
+    assert res["ok"] is True
+    assert [f["path"] for f in res["files"]] == ["config/db.js", "models/User.js", "server.js"]
+    assert all(f["syntax_ok"] for f in res["files"])
+    # Step 3 rule: raw code of config/db.js MUST NOT be injected into models/User.js or server.js prompts, only 1-line summary!
+    assert "return true;" not in seen_prompts[1]
+    assert "defines: connectDB" in seen_prompts[2]
+    assert "### Project Plan" in res["markdown"]
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -300,4 +371,6 @@ if __name__ == '__main__':
     test_safe_dual_manager_139_fix()
     test_code_validator_and_continue()
     test_verified_coding_autofix_and_stream_continue()
+    test_universal_templates_and_validators()
+    test_big_code_engine_5_steps()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

@@ -342,32 +342,60 @@ class DualModelManagerSafe:
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
 
+    async def generate_raw_safe(
+        self,
+        want: str,
+        raw_prompt: str,
+        max_tokens: int = MAX_TOKENS_CODING,
+    ) -> str:
+        """Run a pre-formatted prompt safely under _gen_lock."""
+        async with self.gen_lock:
+            self._active_ops += 1
+            try:
+                llm = await asyncio.to_thread(self._load_sync, want)
+                return await asyncio.to_thread(
+                    _run_raw_completion, llm, raw_prompt, want, max_tokens
+                )
+            finally:
+                self._active_ops = max(0, self._active_ops - 1)
+
     async def generate_verified_coding(
         self,
         prompt: str,
         max_tokens: int = MAX_TOKENS_CODING,
         history_text: str = "",
         doc_text: str = "",
+        raw_prompt_override: Optional[str] = None,
+        lang_hint: Optional[str] = None,
     ) -> str:
         """
         Full verified coding pipeline under _gen_lock:
-        generate -> auto-continue if truncated -> syntax check (py_compile / node --check / brackets) -> 1 auto-fix pass.
+        generate -> auto-continue if truncated -> syntax check (py_compile / node --check / javac / gofmt / php -l / brackets) -> 1 auto-fix pass.
         """
         async with self.gen_lock:
             self._active_ops += 1
             try:
                 llm = await asyncio.to_thread(self._load_sync, "coding")
-                out = await asyncio.to_thread(
-                    generate_dual,
-                    llm,
-                    prompt,
-                    "coding",
-                    max_tokens,
-                    history_text,
-                    doc_text,
-                )
+                if raw_prompt_override:
+                    out = await asyncio.to_thread(
+                        _run_raw_completion,
+                        llm,
+                        raw_prompt_override,
+                        "coding",
+                        max_tokens,
+                    )
+                else:
+                    out = await asyncio.to_thread(
+                        generate_dual,
+                        llm,
+                        prompt,
+                        "coding",
+                        max_tokens,
+                        history_text,
+                        doc_text,
+                    )
 
-                if is_code_truncated(out, prompt=prompt):
+                if is_code_truncated(out, prompt=prompt, lang_hint=lang_hint):
                     logger.info(
                         "[AutoContinue] Coding output truncated; running continuation pass..."
                     )
@@ -381,7 +409,7 @@ class DualModelManagerSafe:
                     out = stitch_continuation(out, cont)
 
                 ok, err, lang = await asyncio.to_thread(
-                    check_syntax, out, prompt
+                    check_syntax, out, prompt, lang_hint
                 )
                 if not ok and err:
                     logger.warning(
@@ -396,7 +424,7 @@ class DualModelManagerSafe:
                     )
                     if fixed:
                         fix_ok, _, _ = await asyncio.to_thread(
-                            check_syntax, fixed, prompt
+                            check_syntax, fixed, prompt, lang_hint
                         )
                         if fix_ok or len(fixed) >= len(out) // 2:
                             out = fixed

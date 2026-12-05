@@ -10,6 +10,8 @@ Cutoff + Speed + Quality Fix (V5)
 import os
 from typing import Dict, Optional
 
+from services.universal_code_templates import get_universal_coding_system_prompt
+
 MAX_TOKENS_CODING = 512
 MAX_TOKENS_NONTECH = 256
 CPU_THREADS = int(os.getenv("CPU_THREADS", "2"))
@@ -55,16 +57,14 @@ def build_prompt_v5(
     want: str = "coding",
     history_text: str = "",
     doc_text: str = "",
+    filepath: str = "",
+    lang_hint: Optional[str] = None,
 ) -> str:
     """Build structured <|system|>/<|user|>/<|assistant|> prompt sized for n_ctx=2048."""
     want_norm = "coding" if want == "coding" else "nontech"
     if want_norm == "coding":
-        sys_msg = (
-            "You are a code assistant. Rules:\n"
-            "- Output ONLY complete working code matching the exact request. Do NOT add unrequested libraries (no helmet or rateLimit unless asked). No explanation.\n"
-            "- Close all brackets and never stop mid-function. Keep output scoped to one clean file.\n"
-            "- Security: hash passwords with bcrypt, use parameterized SQL queries, read JWT secrets from .env, validate user inputs.\n"
-            "- Modern stack: for Node/JS use Node 20 ESM (import/export) and async/await."
+        sys_msg = get_universal_coding_system_prompt(
+            prompt, filepath=filepath, lang_hint=lang_hint
         )
     else:
         sys_msg = (
