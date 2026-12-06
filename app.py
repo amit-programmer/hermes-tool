@@ -121,6 +121,14 @@ from services.dual_model_manager_safe import (
     stream_dual,
 )
 from services.big_code_engine import is_big_code_request, run_big_code_workflow
+from services.feedback_store import get_counts, save_feedback
+from services.fix_all_v2 import (
+    clean_coding_output,
+    clean_nontech_output,
+    detect_filename,
+    get_cache_key,
+    resolve_max_tokens_v2,
+)
 from services.fix_cutoff_speed_quality import resolve_max_tokens
 from services.warmup_fix_v4 import warmup_model_on_startup, keep_warm_loop
 from services.coding_model_cpu_only_v3 import (
@@ -302,6 +310,7 @@ class ChatCompletionRequest(BaseModel):
     stream: Optional[bool] = False
     stop: Optional[Union[str, List[str]]] = None
     session_id: Optional[str] = None
+    retry: Optional[bool] = False
 
 
 
@@ -481,15 +490,22 @@ async def generate_on_zerogpu(prompt_text: str, max_tokens: int = 500) -> str:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, generate_on_gpu_heavy, prompt_text, max_tokens)
 
-async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "", doc_text: str = "") -> str:
+async def handle_chat(
+    message: str,
+    max_tokens: int = 128,
+    history_text: str = "",
+    doc_text: str = "",
+    history_list: Optional[list] = None,
+    retry: bool = False,
+) -> str:
     """
-    Unified Central Brain Pipeline (V4 Warm Pool + Dual-Model CPU):
+    Unified Central Brain Pipeline (V4 Warm Pool + Dual-Model CPU + Fix V2):
     1. Greeting? -> <1ms Template
     2. Identity? -> <1ms Template (Somi AI Co-Founder)
     3. Router -> 'coding' (Granite 3B) vs 'nontech' (Qwen 1.5B)
-    4. Model-Scoped Cache -> MD5(want|msg) <5ms DiskCache (coding aur nontech cache alag)
+    4. Full-Prompt Model-Scoped Cache -> SHA256(want|prompt|max_tokens) (bypassed on retry=True)
     5. Promise -> If same prompt+model is currently generating, await that future
-    6. DualModelManager -> 1 active model in RAM with clean swap (n_ctx=2048, n_batch=512)
+    6. DualModelManagerSafe -> Model-specific stops, ChatML/Granite prompts, cleanup + auto-continue
     """
     msg = (message or "").strip()
     if not msg:
@@ -505,17 +521,19 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
     if route == "identity":
         return "Mera naam Somi hai. Main tumhari AI Co-Founder hu. Tumhare har project, coding aur business logic me sath dungi."
 
-    # 3. Dual Router + Model-Scoped Cache (<5ms, coding & nontech kept separate)
+    # 3. Dual Router + Full-Prompt Cache (<5ms, zero prefix collision; retry=True bypasses cache)
     want = "coding" if is_coding(msg) else "nontech"
-    scoped_msg = f"{want}|{msg}"
-    cached = cache_manager.get(scoped_msg)
-    if cached:
-        logger.info(f"[Cache Hit:{want}] Immediate return for query: {msg[:30]}...")
-        return cached
+    effective_max = resolve_max_tokens_v2(want, msg)
+    scoped_msg = get_cache_key(want, msg, effective_max)
+    if not retry:
+        cached = cache_manager.get(scoped_msg)
+        if cached:
+            logger.info(f"[Cache Hit:{want}] Immediate return for query: {msg[:30]}...")
+            return cached
 
-    # 4. In-Flight Promise Deduplication (avoids duplicate concurrent model inference)
-    cache_key = hashlib.md5(scoped_msg.lower().encode("utf-8")).hexdigest()
-    if cache_key in _inflight:
+    # 4. In-Flight Promise Deduplication (bypassed with timestamp key on retry=True)
+    cache_key = f"{scoped_msg}:retry:{time.time()}" if retry else scoped_msg
+    if not retry and cache_key in _inflight:
         logger.info(f"[In-Flight Dedup] Awaiting active generation for: {msg[:30]}...")
         try:
             return await _inflight[cache_key]
@@ -527,7 +545,7 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
     _inflight[cache_key] = future
 
     try:
-        effective_max = resolve_max_tokens(want, max_tokens)
+        effective_max = max(effective_max, resolve_max_tokens(want, max_tokens))
 
         # 5A. Optional HF Router only when cpu_only is explicitly False
         if not FAST_SETTINGS.get("cpu_only", True):
@@ -574,10 +592,10 @@ async def handle_chat(message: str, max_tokens: int = 128, history_text: str = "
                             doc_text=doc_text,
                         )
                 else:
-                    ans = await safe_dual_manager.generate_safe(
-                        want,
+                    ans = await safe_dual_manager.generate_nontech_v2(
                         msg,
                         max_tokens=effective_max,
+                        history=history_list,
                         history_text=history_text,
                         doc_text=doc_text,
                     )
@@ -639,21 +657,24 @@ async def chat_completions(req: ChatCompletionRequest):
         session.add_message("user", last_user_msg)
         doc_text = (session.get_pinned_context_block() or "")[:FAST_SETTINGS.get("doc_max_chars", 1200)]
 
-    hist_turns = []
-    for m in req.messages[:-1][-FAST_SETTINGS.get("history_limit", 2):]:
-        if m.content:
-            hist_turns.append(f"{m.role}:{m.content.strip()}")
+    hist_list = [
+        {"role": m.role, "content": m.content.strip()}
+        for m in req.messages[:-1][-4:]
+        if m.content
+    ]
+    hist_turns = [f"{h['role']}:{h['content']}" for h in hist_list[-FAST_SETTINGS.get("history_limit", 2):]]
     history_text = "\n".join(hist_turns)[-600:]
     want_peek = "coding" if is_coding(last_user_msg) else "nontech"
-    eff_max = resolve_max_tokens(want_peek, req.max_tokens)
+    eff_max = resolve_max_tokens_v2(want_peek, last_user_msg)
 
     # 1. Real-time Streaming (SSE): Instant on fast-path/cache, true token-by-token on Dual CPU
-    scoped_peek = f"{want_peek}|{last_user_msg}"
+    scoped_peek = get_cache_key(want_peek, last_user_msg, eff_max)
+    is_retry = bool(req.retry)
     if req.stream:
         route_peek = identify_message(last_user_msg)
         is_fast_path = (
             route_peek in ("greeting", "identity")
-            or cache_manager.has(scoped_peek)
+            or (not is_retry and cache_manager.has(scoped_peek))
             or (want_peek == "coding" and is_big_code_request(last_user_msg))
         )
 
@@ -673,7 +694,14 @@ async def chat_completions(req: ChatCompletionRequest):
                 yield f"data: {json.dumps(initial_chunk)}\n\n"
 
                 if is_fast_path:
-                    ans = await handle_chat(last_user_msg, max_tokens=eff_max, history_text=history_text, doc_text=doc_text)
+                    ans = await handle_chat(
+                        last_user_msg,
+                        max_tokens=eff_max,
+                        history_text=history_text,
+                        doc_text=doc_text,
+                        history_list=hist_list,
+                        retry=is_retry,
+                    )
                     if session and ans:
                         session.add_message("assistant", ans)
                     words = ans.split(" ")
@@ -692,7 +720,7 @@ async def chat_completions(req: ChatCompletionRequest):
                         yield f"data: {json.dumps(chunk)}\n\n"
                         await asyncio.sleep(0.005)
                 else:
-                    # True token-by-token Dual CPU streaming serialized under _gen_lock (with auto-continue)
+                    # True token-by-token Dual CPU streaming serialized under _gen_lock (with V2 stops + continue)
                     acc = []
                     async for tok in safe_dual_manager.stream_verified_safe(
                         want_peek,
@@ -700,6 +728,7 @@ async def chat_completions(req: ChatCompletionRequest):
                         max_tokens=eff_max,
                         history_text=history_text,
                         doc_text=doc_text,
+                        history=hist_list,
                     ):
                         acc.append(tok)
                         chunk = {
@@ -715,7 +744,11 @@ async def chat_completions(req: ChatCompletionRequest):
                         }
                         yield f"data: {json.dumps(chunk)}\n\n"
 
-                    full_text = sanitize_assistant_output("".join(acc))
+                    raw_joined = sanitize_assistant_output("".join(acc))
+                    if want_peek == "nontech":
+                        full_text = clean_nontech_output(raw_joined)
+                    else:
+                        full_text = clean_coding_output(raw_joined, detect_filename(last_user_msg))
                     if full_text:
                         cache_manager.set(scoped_peek, full_text)
                         if session:
@@ -763,7 +796,14 @@ async def chat_completions(req: ChatCompletionRequest):
 
     # 2. Non-Streaming execution via unified brain
     start_t = time.time()
-    ans = await handle_chat(last_user_msg, max_tokens=eff_max, history_text=history_text, doc_text=doc_text)
+    ans = await handle_chat(
+        last_user_msg,
+        max_tokens=eff_max,
+        history_text=history_text,
+        doc_text=doc_text,
+        history_list=hist_list,
+        retry=is_retry,
+    )
     duration = time.time() - start_t
 
     if session and ans:
@@ -808,6 +848,7 @@ class DirectChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
     max_tokens: Optional[int] = 300
+    retry: Optional[bool] = False
 
 @app.post("/chat")
 async def direct_chat_endpoint(req: DirectChatRequest):
@@ -819,15 +860,16 @@ async def direct_chat_endpoint(req: DirectChatRequest):
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     t0 = time.time()
-    answer = await handle_chat(msg, max_tokens=req.max_tokens or 300)
+    answer = await handle_chat(msg, max_tokens=req.max_tokens or 300, retry=bool(req.retry))
     latency_ms = (time.time() - t0) * 1000.0
 
     want_msg = "coding" if is_coding(msg) else "nontech"
+    v2_key = get_cache_key(want_msg, msg, resolve_max_tokens_v2(want_msg, msg))
     return {
         "answer": answer,
         "route": str(identify_message(msg)),
         "model_used": want_msg,
-        "cached": cache_manager.has(f"{want_msg}|{msg}"),
+        "cached": (not bool(req.retry)) and cache_manager.has(v2_key),
         "latency_ms": round(latency_ms, 2)
     }
 
@@ -879,6 +921,35 @@ async def serve_example_human_page():
     if p.exists():
         return HTMLResponse(p.read_text(encoding="utf-8"))
     raise HTTPException(status_code=404, detail="Page not found")
+
+
+@app.get('/chat-v2', response_class=HTMLResponse)
+async def serve_chat_v2_page():
+    """Somi Chat V2 UI (templates_new/chat.html) leaving templates/index.html untouched."""
+    p = Path(__file__).parent / "templates_new" / "chat.html"
+    if p.exists():
+        return HTMLResponse(p.read_text(encoding="utf-8"))
+    raise HTTPException(status_code=404, detail="Chat V2 page not found")
+
+
+@app.post('/v1/feedback')
+async def feedback_endpoint(req: Request):
+    """Save Good/Bad/Retry feedback without touching any external database."""
+    body = await req.json()
+    res = save_feedback(
+        body.get("prompt_id", ""),
+        body.get("prompt_text", ""),
+        body.get("response_text", ""),
+        body.get("rating", ""),
+        body.get("retry", False),
+    )
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+@app.get('/v1/feedback')
+async def feedback_counts():
+    """Return aggregate Good/Bad/Retry feedback counts."""
+    return get_counts()
 
 # --- File Extraction & Multipart Chat Endpoints (Zero Vector DB) ---
 

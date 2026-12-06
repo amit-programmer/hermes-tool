@@ -1,8 +1,8 @@
 {
   "app.py": {
-    "mtime": 1796488708.559427,
-    "seen": 1796489130.8895104,
-    "ast_hash": "f757707445caa1414653805b71bfdcb5",
+    "mtime": 1796548898.074809,
+    "seen": 1796549428.4751945,
+    "ast_hash": "966e6c29a2a155b5d3d2e47cd1f720f5",
     "semantic_hash": ""
   },
   "big_file_handler.py": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "tests/test_codegen.py": {
-    "mtime": 1796488774.4364054,
-    "seen": 1796489130.8895104,
-    "ast_hash": "e82d855f2738ff7b520eb3db9a967609",
+    "mtime": 1796549142.802003,
+    "seen": 1796549428.4761932,
+    "ast_hash": "dd142292565661a29dd28c6c0c355793",
     "semantic_hash": ""
   },
   "tests/test_codegen_service.py": {
@@ -288,9 +288,9 @@
     "semantic_hash": ""
   },
   "services/dual_model_manager_safe.py": {
-    "mtime": 1796488702.154668,
-    "seen": 1796489130.8895104,
-    "ast_hash": "bea67e40e003680cafe90f42b12fec32",
+    "mtime": 1796549175.1668603,
+    "seen": 1796549428.4761932,
+    "ast_hash": "8b2b40744221fdd8a5c8928eab8e83e7",
     "semantic_hash": ""
   },
   "FIX_EXIT_139_SEGFAULT.md": {
@@ -339,6 +339,30 @@
     "mtime": 1796488634.6412973,
     "seen": 1796489130.8895104,
     "ast_hash": "701b9c5ecc3debe2d31d02931df3430c",
+    "semantic_hash": ""
+  },
+  "services/feedback_store.py": {
+    "mtime": 1796548607.0715473,
+    "seen": 1796549428.4761932,
+    "ast_hash": "fef95ecbd3d456ee6550941625e4c5e2",
+    "semantic_hash": ""
+  },
+  "services/fix_all_v2.py": {
+    "mtime": 1796548623.585679,
+    "seen": 1796549428.4761932,
+    "ast_hash": "cca1d59c7e235d05b7aaa32ca0c5835e",
+    "semantic_hash": ""
+  },
+  "PATCH_STEPS.md": {
+    "mtime": 1796548598.9637575,
+    "seen": 1796549428.4761932,
+    "ast_hash": "a8e55c0941f8129210f7265aab0c9158",
+    "semantic_hash": ""
+  },
+  "templates_new/chat.html": {
+    "mtime": 1796548749.9082024,
+    "seen": 1796549428.4761932,
+    "ast_hash": "92013c3d36c31013601c79fe9d9f3f39",
     "semantic_hash": ""
   }
 }

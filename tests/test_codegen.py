@@ -99,15 +99,16 @@ def test_dual_model_manager():
     p_code = dual_build_prompt('express api', 'coding')
     p_nontech = dual_build_prompt('Delhi places', 'nontech')
     assert p_code.startswith('<|system|>')
-    assert '<|user|>\nexpress api\n<|assistant|>' in p_code
-    assert 'Hinglish' in p_nontech and 'Do not repeat same line' in p_nontech
+    assert 'Filename for this task: app.js' in p_code and '<|assistant|>' in p_code
+    assert p_nontech.startswith('<|im_start|>system') and 'Hinglish' in p_nontech
     class FakeDualLlama:
-        def __call__(self, prompt, max_tokens=512, temperature=0.1, top_p=0.9, repeat_penalty=1.1, stop=None, stream=False):
+        def __call__(self, prompt, max_tokens=512, temperature=0.1, top_p=0.9, repeat_penalty=1.15, stop=None, stream=False):
             if stream:
                 return iter([{'choices': [{'text': 'India '}]}, {'choices': [{'text': 'Gate'}]}])
-            return {'choices': [{'text': f't={temperature},m={max_tokens},rp={repeat_penalty},tp={top_p}'}]}
-    assert generate_dual(FakeDualLlama(), 'express', 'coding', max_tokens=128) == 't=0.1,m=512,rp=1.1,tp=0.9'
-    assert generate_dual(FakeDualLlama(), 'delhi', 'nontech', max_tokens=128) == 't=0.3,m=256,rp=1.15,tp=0.9'
+            s0 = stop[0] if stop else ''
+            return {'choices': [{'text': f't={temperature},m={max_tokens},rp={repeat_penalty},tp={top_p},s={s0}'}]}
+    assert generate_dual(FakeDualLlama(), 'express', 'coding', max_tokens=128) == 't=0.1,m=512,rp=1.15,tp=0.9,s=<|end_of_text|>'
+    assert generate_dual(FakeDualLlama(), 'delhi', 'nontech', max_tokens=128) == 't=0.4,m=256,rp=1.1,tp=0.9,s=<|im_end|>'
     assert "".join(stream_dual(FakeDualLlama(), 'delhi', 'nontech')) == 'India Gate'
 
 def test_safe_dual_manager_139_fix():
@@ -146,7 +147,7 @@ def test_safe_dual_manager_139_fix():
                         time.sleep(0.03)
                         yield {"choices": [{"text": "world"}]}
                     return _gen()
-                return {"choices": [{"text": "safe_ok"}]}
+                return {"choices": [{"text": "safe_ok."}]}
             finally:
                 with concurrent_state["lock"]:
                     concurrent_state["active"] -= 1
@@ -166,7 +167,7 @@ def test_safe_dual_manager_139_fix():
         assert warmed_while_busy is False
         g2 = asyncio.create_task(mgr.generate_safe("coding", "write js"))
         r1, r2 = await asyncio.gather(g1, g2)
-        assert r1 == "safe_ok" and r2 == "safe_ok"
+        assert r1 == "safe_ok." and r2 == "safe_ok."
 
         # Verify CPU-safe load params
         assert init_kwargs[0]["n_ctx"] == 2048
@@ -185,7 +186,7 @@ def test_safe_dual_manager_139_fix():
             mgr.generate_safe("nontech", "follow up"),
         )
         assert s_res == "hello world"
-        assert g3 == "safe_ok"
+        assert g3 == "safe_ok."
         assert "/tmp/coding.gguf" in closed_models
         assert concurrent_state["max_active"] == 1
 
@@ -355,6 +356,98 @@ def test_big_code_engine_5_steps():
     assert "defines: connectDB" in seen_prompts[2]
     assert "### Project Plan" in res["markdown"]
 
+def test_fix_all_v2_and_feedback_and_chat_ui():
+    import asyncio
+    import tempfile
+    from pathlib import Path
+    import types
+    import services.feedback_store as fb_store
+    from services.dual_model_manager_safe import DualModelManagerSafe
+    from services.fix_all_v2 import (
+        build_qwen_prompt,
+        clean_coding_output,
+        clean_nontech_output,
+        detect_filename,
+        get_cache_key,
+        is_truncated_v2,
+        resolve_max_tokens_v2,
+    )
+
+    assert detect_filename("Express hello world API") == "app.js"
+    assert detect_filename("Flask todo 3 routes") == "app.py"
+    assert detect_filename("FastAPI login endpoint") == "main.py"
+    assert detect_filename("React counter component") == "App.jsx"
+
+    k1 = get_cache_key("nontech", "Delhi me ghumne ki 3 jagah batao", 400)
+    k2 = get_cache_key("nontech", "Delhi me ghumne ki 10 jagah batao", 600)
+    assert k1 != k2
+    assert resolve_max_tokens_v2("nontech", "Delhi me ghumne ki 3 jagah batao, short me") == 400
+    assert resolve_max_tokens_v2("nontech", "Delhi vs Jaipur 5 point compare") == 600
+    assert resolve_max_tokens_v2("coding", "10 Express routes users+orders") == 700
+
+    # History drops old river hallucination + adds anti-repeat on 'inke alawa'
+    qp, qstops = build_qwen_prompt(
+        [{"role": "assistant", "content": "Ganga Yamuna Indus river famous hai."}],
+        "Delhi me ghumne ki 10 jagah batao, inke alawa",
+    )
+    assert "Ganga" not in qp.split("<|im_start|>assistant\n")[-2] or "Ganga Yamuna Indus river famous" not in qp
+    assert "Give ONLY NEW items" in qp
+    assert "<|im_end|>" in qstops and "<|endinput|>" in qstops
+
+    assert clean_nontech_output("1. Red Fort<|endinput|> In summary, both") == "1. Red Fort."
+    assert is_truncated_v2("Delhi vs Jaipur: 1. Food or}", "nontech") is True
+
+    cleaned_js = clean_coding_output(
+        "Sure, here is the code:\n```js\nimport express from 'express';\n```\nHere is corrected code:\n```js\nshort();\n```",
+        "app.js",
+    )
+    assert cleaned_js.startswith("// File: app.js")
+    assert "import express" in cleaned_js and "short();" not in cleaned_js
+
+    # Non-tech auto-continue under DualModelManagerSafe
+    mgr = DualModelManagerSafe()
+    nt_calls = []
+    class NontechMockLlama:
+        def __init__(self, **kwargs): pass
+        def close(self): pass
+        def __call__(self, prompt, max_tokens=512, temperature=0.4, stop=None, stream=False, **kwargs):
+            nt_calls.append((prompt, stop))
+            if len(nt_calls) == 1:
+                return {"choices": [{"text": "1. Red Fort\n2. India Gate or<|endinput|>"}]}
+            return {"choices": [{"text": "3. Qutub Minar. Conclusion: Delhi historic aur lively city hai."}]}
+
+    fake_mod = types.ModuleType("llama_cpp")
+    fake_mod.Llama = NontechMockLlama
+    prev = sys.modules.get("llama_cpp")
+    sys.modules["llama_cpp"] = fake_mod
+    mgr._get_path = lambda w: f"/tmp/{w}.gguf"
+    try:
+        nt_res = asyncio.run(mgr.generate_nontech_v2("Delhi 3 jagah batao"))
+        assert len(nt_calls) == 2
+        assert "<|endinput|>" not in nt_res
+        assert "Qutub Minar" in nt_res
+    finally:
+        if prev is not None:
+            sys.modules["llama_cpp"] = prev
+        else:
+            sys.modules.pop("llama_cpp", None)
+
+    # Feedback store roundtrip in isolated temp file
+    orig_fb = fb_store._FILE
+    with tempfile.TemporaryDirectory() as td:
+        fb_store._FILE = Path(td) / "fb.jsonl"
+        assert fb_store.save_feedback("p1", "hi", "hello", "good", False)["ok"] is True
+        assert fb_store.save_feedback("p2", "err", "bad", "bad", True)["ok"] is True
+        counts = fb_store.get_counts()
+        assert counts == {"good": 1, "bad": 1, "retry": 1}
+    fb_store._FILE = orig_fb
+
+    # Check templates_new/chat.html passes frontend human UI rules + required controls
+    chat_html = Path("templates_new/chat.html").read_text(encoding="utf-8")
+    assert check_frontend_ai_look(chat_html) == []
+    for marker in ("Copy", "Share", "Edit", "Good", "Bad", "Retry", "File:", "/v1/feedback"):
+        assert marker in chat_html
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -373,4 +466,5 @@ if __name__ == '__main__':
     test_verified_coding_autofix_and_stream_continue()
     test_universal_templates_and_validators()
     test_big_code_engine_5_steps()
+    test_fix_all_v2_and_feedback_and_chat_ui()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

@@ -9,17 +9,29 @@ import asyncio
 import gc
 import logging
 import os
-from typing import AsyncGenerator, Generator, Optional
+from typing import AsyncGenerator, Generator, List, Optional
 
 from services.code_validator import (
     check_syntax,
     is_code_truncated,
     stitch_continuation,
 )
+from services.fix_all_v2 import (
+    CODING_STOPS,
+    NONTECH_STOPS,
+    _SPECIAL,
+    build_continue_prompt as build_continue_prompt_v2,
+    build_granite_prompt,
+    build_qwen_prompt,
+    clean_coding_output,
+    clean_nontech_output,
+    detect_filename,
+    is_truncated_v2,
+    resolve_max_tokens_v2,
+)
 from services.fix_cutoff_speed_quality import (
     CPU_THREADS,
     MAX_TOKENS_CODING,
-    STOP_TOKENS,
     build_autofix_prompt,
     build_continue_prompt,
     build_prompt_v5,
@@ -42,16 +54,74 @@ MODELS = {
 }
 
 
+def _parse_history_lines(
+    history: Optional[List[dict]] = None, history_text: str = ""
+) -> List[dict]:
+    """Convert compact history_text into ChatML message dicts when history list is absent."""
+    if history:
+        return list(history)
+    parsed: List[dict] = []
+    for line in (history_text or "").splitlines():
+        ln = line.strip()
+        if not ln:
+            continue
+        if ":" in ln:
+            role, content = ln.split(":", 1)
+            r_norm = role.strip().lower()
+            if r_norm in ("user", "assistant"):
+                parsed.append({"role": r_norm, "content": content.strip()})
+                continue
+        parsed.append({"role": "user", "content": ln})
+    return parsed
+
+
 def build_prompt(
     prompt: str,
     want: str = "coding",
     history_text: str = "",
     doc_text: str = "",
+    history: Optional[List[dict]] = None,
 ) -> str:
-    """Build structured <|system|>/<|user|>/<|assistant|> prompt sized for n_ctx=2048."""
-    return build_prompt_v5(
-        prompt, want=want, history_text=history_text, doc_text=doc_text
-    )
+    """Build model-specific prompt: Qwen ChatML (<|im_start|>) or Granite (<|system|>...<|end|>)."""
+    want_norm = "coding" if want == "coding" else "nontech"
+    hist_list = _parse_history_lines(history=history, history_text=history_text)
+    if want_norm == "nontech":
+        full_prompt, _ = build_qwen_prompt(hist_list, prompt, doc_text=doc_text)
+        return full_prompt
+
+    filename = detect_filename(prompt)
+    if filename.endswith((".java", ".go", ".php")):
+        return build_prompt_v5(
+            prompt, want="coding", history_text=history_text, doc_text=doc_text, filepath=filename
+        )
+    full_prompt, _ = build_granite_prompt(hist_list, prompt, filename, doc_text=doc_text)
+    return full_prompt
+
+
+def _v2_sampling_and_stops(
+    want: str,
+    max_tokens: int,
+    stops_override: Optional[List[str]] = None,
+    temp_override: Optional[float] = None,
+) -> dict:
+    """Return model-specific temperature, repeat_penalty, max_tokens, and separate stop list."""
+    want_norm = "coding" if want == "coding" else "nontech"
+    base = get_generation_params(want_norm, max_tokens)
+    if want_norm == "nontech":
+        return {
+            "max_tokens": max(int(max_tokens or 0), base["max_tokens"]),
+            "temperature": 0.4 if temp_override is None else temp_override,
+            "top_p": 0.9,
+            "repeat_penalty": 1.1,
+            "stop": list(stops_override or NONTECH_STOPS),
+        }
+    return {
+        "max_tokens": max(int(max_tokens or 0), base["max_tokens"]),
+        "temperature": 0.1 if temp_override is None else temp_override,
+        "top_p": 0.9,
+        "repeat_penalty": 1.15,
+        "stop": list(stops_override or CODING_STOPS),
+    }
 
 
 def _run_raw_completion(
@@ -59,16 +129,20 @@ def _run_raw_completion(
     full_prompt: str,
     want: str = "coding",
     max_tokens: int = MAX_TOKENS_CODING,
+    stops_override: Optional[List[str]] = None,
+    temp_override: Optional[float] = None,
 ) -> str:
-    """Execute one synchronous completion call with tuned V5 sampling parameters."""
-    params = get_generation_params(want, max_tokens)
+    """Execute one synchronous completion call with model-specific stops & V2 sampling params."""
+    cfg = _v2_sampling_and_stops(
+        want, max_tokens, stops_override=stops_override, temp_override=temp_override
+    )
     out = llm(
         full_prompt,
-        max_tokens=params["max_tokens"],
-        temperature=params["temperature"],
-        top_p=params["top_p"],
-        repeat_penalty=params["repeat_penalty"],
-        stop=STOP_TOKENS,
+        max_tokens=cfg["max_tokens"],
+        temperature=cfg["temperature"],
+        top_p=cfg["top_p"],
+        repeat_penalty=cfg["repeat_penalty"],
+        stop=cfg["stop"],
     )
     return out["choices"][0]["text"].strip()
 
@@ -78,16 +152,20 @@ def _stream_raw_completion(
     full_prompt: str,
     want: str = "coding",
     max_tokens: int = MAX_TOKENS_CODING,
+    stops_override: Optional[List[str]] = None,
+    temp_override: Optional[float] = None,
 ) -> Generator[str, None, None]:
-    """Yield streamed tokens for one prompt with tuned V5 sampling parameters."""
-    params = get_generation_params(want, max_tokens)
+    """Yield streamed tokens for one prompt with model-specific stops & V2 sampling params."""
+    cfg = _v2_sampling_and_stops(
+        want, max_tokens, stops_override=stops_override, temp_override=temp_override
+    )
     stream = llm(
         full_prompt,
-        max_tokens=params["max_tokens"],
-        temperature=params["temperature"],
-        top_p=params["top_p"],
-        repeat_penalty=params["repeat_penalty"],
-        stop=STOP_TOKENS,
+        max_tokens=cfg["max_tokens"],
+        temperature=cfg["temperature"],
+        top_p=cfg["top_p"],
+        repeat_penalty=cfg["repeat_penalty"],
+        stop=cfg["stop"],
         stream=True,
     )
     for chunk in stream:
@@ -229,8 +307,17 @@ class DualModelManagerSafe:
         max_tokens: int = MAX_TOKENS_CODING,
         history_text: str = "",
         doc_text: str = "",
+        history: Optional[List[dict]] = None,
     ) -> str:
-        """Load if needed and run generation strictly serialized under _gen_lock."""
+        """Load if needed and run generation strictly serialized under _gen_lock (with V2 cleanup & continue)."""
+        if want != "coding":
+            return await self.generate_nontech_v2(
+                prompt,
+                max_tokens=max_tokens,
+                history=history,
+                history_text=history_text,
+                doc_text=doc_text,
+            )
         async with self.gen_lock:
             self._active_ops += 1
             try:
@@ -244,6 +331,53 @@ class DualModelManagerSafe:
                     history_text,
                     doc_text,
                 )
+            finally:
+                self._active_ops = max(0, self._active_ops - 1)
+
+    async def generate_nontech_v2(
+        self,
+        prompt: str,
+        max_tokens: int = 512,
+        history: Optional[List[dict]] = None,
+        history_text: str = "",
+        doc_text: str = "",
+    ) -> str:
+        """Qwen ChatML generation with NONTECH_STOPS, special-token cleanup, and 1 continue pass."""
+        hist_list = _parse_history_lines(history=history, history_text=history_text)
+        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2("nontech", prompt))
+        qwen_prompt, stops = build_qwen_prompt(hist_list, prompt, doc_text=doc_text)
+
+        async with self.gen_lock:
+            self._active_ops += 1
+            try:
+                llm = await asyncio.to_thread(self._load_sync, "nontech")
+                raw = await asyncio.to_thread(
+                    _run_raw_completion,
+                    llm,
+                    qwen_prompt,
+                    "nontech",
+                    eff_tokens,
+                    stops,
+                    0.4,
+                )
+                raw_no_tok = _SPECIAL.sub("", raw).strip()
+                text = clean_nontech_output(raw)
+                if is_truncated_v2(raw_no_tok, "nontech"):
+                    logger.info("[AutoContinue-NonTech] Output truncated; running 1 continue pass...")
+                    cont_prompt = build_continue_prompt_v2("nontech", raw_no_tok, prompt)
+                    extra = await asyncio.to_thread(
+                        _run_raw_completion,
+                        llm,
+                        cont_prompt,
+                        "nontech",
+                        300,
+                        stops,
+                        0.3,
+                    )
+                    extra_clean = clean_nontech_output(extra)
+                    if extra_clean:
+                        text = clean_nontech_output(f"{raw_no_tok} {extra_clean}")
+                return text
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
 
@@ -311,34 +445,58 @@ class DualModelManagerSafe:
         max_tokens: int = MAX_TOKENS_CODING,
         history_text: str = "",
         doc_text: str = "",
+        history: Optional[List[dict]] = None,
     ) -> AsyncGenerator[str, None]:
-        """Stream tokens immediately, then auto-continue once if coding output cuts off."""
+        """Stream tokens immediately with model-specific stops, then auto-continue once if truncated."""
+        hist_list = _parse_history_lines(history=history, history_text=history_text)
+        want_norm = "coding" if want == "coding" else "nontech"
+        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2(want_norm, prompt))
+
         async with self.gen_lock:
             self._active_ops += 1
             try:
-                llm = await asyncio.to_thread(self._load_sync, want)
+                llm = await asyncio.to_thread(self._load_sync, want_norm)
                 full_prompt = build_prompt(
-                    prompt, want=want, history_text=history_text, doc_text=doc_text
+                    prompt,
+                    want=want_norm,
+                    history_text=history_text,
+                    doc_text=doc_text,
+                    history=hist_list,
                 )
                 acc = []
                 async for tok in self._stream_prompt_tokens(
-                    llm, full_prompt, want, max_tokens
+                    llm, full_prompt, want_norm, eff_tokens
                 ):
                     acc.append(tok)
                     yield tok
 
-                if want == "coding" and acc:
+                if acc:
                     partial = "".join(acc)
-                    if is_code_truncated(partial, prompt=prompt):
+                    if want_norm == "coding" and (
+                        is_truncated_v2(partial, "coding")
+                        or is_code_truncated(partial, prompt=prompt)
+                    ):
                         logger.info(
                             "[StreamAutoContinue] Coding output truncated; streaming continuation..."
                         )
                         cont_prompt = build_continue_prompt(partial)
                         yield "\n"
                         async for cont_tok in self._stream_prompt_tokens(
-                            llm, cont_prompt, "coding", 256
+                            llm, cont_prompt, "coding", 300
                         ):
                             yield cont_tok
+                    elif want_norm == "nontech":
+                        raw_no_tok = _SPECIAL.sub("", partial).strip()
+                        if is_truncated_v2(raw_no_tok, "nontech"):
+                            logger.info(
+                                "[StreamAutoContinue-NonTech] Non-tech truncated; streaming continuation..."
+                            )
+                            cont_prompt = build_continue_prompt_v2("nontech", raw_no_tok, prompt)
+                            yield " "
+                            async for cont_tok in self._stream_prompt_tokens(
+                                llm, cont_prompt, "nontech", 300
+                            ):
+                                yield cont_tok
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
 
@@ -370,8 +528,10 @@ class DualModelManagerSafe:
     ) -> str:
         """
         Full verified coding pipeline under _gen_lock:
-        generate -> auto-continue if truncated -> syntax check (py_compile / node --check / javac / gofmt / php -l / brackets) -> 1 auto-fix pass.
+        Granite prompt + CODING_STOPS -> filename cleanup -> auto-continue if truncated -> syntax check -> 1 auto-fix pass.
         """
+        filename = detect_filename(prompt)
+        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2("coding", prompt))
         async with self.gen_lock:
             self._active_ops += 1
             try:
@@ -382,7 +542,7 @@ class DualModelManagerSafe:
                         llm,
                         raw_prompt_override,
                         "coding",
-                        max_tokens,
+                        eff_tokens,
                     )
                 else:
                     out = await asyncio.to_thread(
@@ -390,12 +550,12 @@ class DualModelManagerSafe:
                         llm,
                         prompt,
                         "coding",
-                        max_tokens,
+                        eff_tokens,
                         history_text,
                         doc_text,
                     )
 
-                if is_code_truncated(out, prompt=prompt, lang_hint=lang_hint):
+                if is_code_truncated(out, prompt=prompt, lang_hint=lang_hint) or is_truncated_v2(out, "coding"):
                     logger.info(
                         "[AutoContinue] Coding output truncated; running continuation pass..."
                     )
@@ -404,9 +564,12 @@ class DualModelManagerSafe:
                         llm,
                         build_continue_prompt(out),
                         "coding",
-                        256,
+                        300,
                     )
                     out = stitch_continuation(out, cont)
+
+                if not raw_prompt_override:
+                    out = clean_coding_output(out, filename)
 
                 ok, err, lang = await asyncio.to_thread(
                     check_syntax, out, prompt, lang_hint
@@ -420,9 +583,11 @@ class DualModelManagerSafe:
                         llm,
                         build_autofix_prompt(out, err),
                         "coding",
-                        max_tokens,
+                        eff_tokens,
                     )
                     if fixed:
+                        if not raw_prompt_override:
+                            fixed = clean_coding_output(fixed, filename)
                         fix_ok, _, _ = await asyncio.to_thread(
                             check_syntax, fixed, prompt, lang_hint
                         )

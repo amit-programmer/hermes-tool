@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Somi Chat V2</title>
+  <style>
+    :root {
+      --bg: #FAFAF8;
+      --card: #FFFFFF;
+      --ink: #141413;
+      --muted: #666560;
+      --line: #E6E4DD;
+      --accent: #0F7A4D;
+      --accent-soft: #E9F4EE;
+      --code-bg: #17181A;
+      --code-ink: #F2F4F8;
+      --warn: #B45309;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--line);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand { font-weight: 700; font-size: 16px; letter-spacing: -0.01em; }
+    .brand span { color: var(--accent); }
+    .hdr-meta { font-size: 12px; color: var(--muted); display: flex; gap: 12px; align-items: center; }
+    .hdr-link { color: var(--accent); text-decoration: none; font-weight: 500; }
+
+    #feed {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 16px 28px;
+      max-width: 860px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .msg-wrap { margin-bottom: 18px; display: flex; flex-direction: column; }
+    .msg-wrap.user { align-items: flex-end; }
+    .msg-wrap.assistant { align-items: flex-start; }
+
+    .bubble {
+      max-width: 88%;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: var(--card);
+      line-height: 1.55;
+      font-size: 14px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg-wrap.user .bubble {
+      background: var(--accent-soft);
+      border-color: #CFE6D8;
+    }
+    .role-tag {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .code-box {
+      margin-top: 6px;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid #2A2C30;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      width: 100%;
+    }
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 12px;
+      background: #202226;
+      border-bottom: 1px solid #2E3137;
+      font-size: 12px;
+    }
+    .file-badge {
+      display: inline-block;
+      background: #263A30;
+      color: #8FE3B5;
+      border: 1px solid #355745;
+      padding: 2px 8px;
+      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .code-box pre {
+      margin: 0;
+      padding: 12px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 6px;
+      flex-wrap: wrap;
+    }
+    .act-btn {
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .act-btn:hover { color: var(--ink); border-color: #C7C4BA; }
+    .act-btn.active-good { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+    .act-btn.active-bad { background: #FEF2F2; color: #B91C1C; border-color: #EF4444; }
+    .act-btn.retry-btn { color: var(--warn); border-color: #EBD2B4; }
+
+    .composer-wrap {
+      background: var(--card);
+      border-top: 1px solid var(--line);
+      padding: 12px 16px;
+    }
+    .composer {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+    }
+    textarea {
+      flex: 1;
+      resize: vertical;
+      min-height: 46px;
+      max-height: 180px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      font-family: inherit;
+      font-size: 14px;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    textarea:focus { outline: 2px solid #B7DEC9; border-color: var(--accent); }
+    #sendBtn {
+      background: var(--ink);
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 11px 18px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #sendBtn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .toast {
+      position: fixed;
+      bottom: 84px;
+      right: 20px;
+      background: var(--ink);
+      color: #fff;
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">Somi<span>.</span> <small style="font-weight:400;color:#666">Chat V2</small></div>
+    <div class="hdr-meta">
+      <span id="statusText">Ready</span>
+      <a class="hdr-link" href="/">Classic UI</a>
+    </div>
+  </header>
+
+  <main id="feed">
+    <div style="color:#666;font-size:13px;padding:8px 0;">
+      Hinglish / English sawaal pucho ya single-file code mango. Coding outputs ke upar filename badge aayega.
+    </div>
+  </main>
+
+  <div class="composer-wrap">
+    <form class="composer" id="chatForm">
+      <textarea id="promptInput" placeholder="Apna sawaal ya coding task likho... (Enter = send, Shift+Enter = new line)"></textarea>
+      <button type="submit" id="sendBtn">Send</button>
+    </form>
+  </div>
+
+  <div class="toast" id="toast">Copied</div>
+
+  <script>
+    const feed = document.getElementById("feed");
+    const form = document.getElementById("chatForm");
+    const input = document.getElementById("promptInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const statusText = document.getElementById("statusText");
+    const toast = document.getElementById("toast");
+
+    const sessionId = "v2-" + Math.random().toString(36).slice(2, 10);
+    const messages = []; // { id, role, content, promptRef, rating }
+    let busy = false;
+
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.style.display = "block";
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { toast.style.display = "none"; }, 1800);
+    }
+
+    function detectBadgeFilename(text) {
+      const m1 = text.match(/^(?:\/\/|#|<!--)\s*File:\s*([^\s>]+)/m);
+      if (m1) return m1[1].trim();
+      if (/from\s+['"]express['"]|require\(['"]express['"]\)|mongoose\.connect|app\.listen\(/i.test(text)) return "app.js";
+      if (/FastAPI\(|from\s+fastapi/i.test(text)) return "main.py";
+      if (/Flask\(|from\s+flask|def\s+\w+\(/i.test(text)) return "app.py";
+      if (/export\s+default\s+function\s+\w+\(|useState\(/i.test(text)) return "App.jsx";
+      return null;
+    }
+
+    function looksLikeCode(text) {
+      return text.includes("```") || /^(?:\/\/|#|<!--)\s*File:/m.test(text) ||
+        /\b(import\s+.*from|const\s+\w+\s*=|def\s+\w+\(|app\.(get|post|listen)\()/m.test(text);
+    }
+
+    function stripOuterFence(text) {
+      const m = text.match(/```(?:\w+)?\n([\s\S]*?)```/);
+      return m ? m[1].trim() : text;
+    }
+
+    async function copyText(txt) {
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast("Copied to clipboard");
+      } catch {
+        showToast("Copy failed");
+      }
+    }
+
+    async function shareText(txt) {
+      if (navigator.share) {
+        try { await navigator.share({ text: txt }); return; } catch {}
+      }
+      await copyText(txt);
+      showToast("Share link/text copied");
+    }
+
+    async function sendFeedback(item, rating, retryFlag) {
+      try {
+        await fetch("/v1/feedback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt_id: item.id,
+            prompt_text: item.promptRef || "",
+            response_text: item.content || "",
+            rating: rating,
+            retry: !!retryFlag
+          })
+        });
+      } catch {}
+    }
+
+    function renderMessages() {
+      feed.innerHTML = "";
+      let lastUserIdx = -1;
+      let lastAsstIdx = -1;
+      messages.forEach((m, i) => {
+        if (m.role === "user") lastUserIdx = i;
+        if (m.role === "assistant") lastAsstIdx = i;
+      });
+
+      messages.forEach((item, idx) => {
+        const wrap = document.createElement("div");
+        wrap.className = "msg-wrap " + item.role;
+
+        const tag = document.createElement("div");
+        tag.className = "role-tag";
+        tag.textContent = item.role === "user" ? "You" : "Somi";
+        wrap.appendChild(tag);
+
+        if (item.role === "assistant" && looksLikeCode(item.content)) {
+          const fname = detectBadgeFilename(item.content) || "app.js";
+          const codeBody = stripOuterFence(item.content);
+          const box = document.createElement("div");
+          box.className = "code-box";
+
+          const head = document.createElement("div");
+          head.className = "code-head";
+          const badge = document.createElement("span");
+          badge.className = "file-badge";
+          badge.textContent = "File: " + fname;
+          const cpCodeBtn = document.createElement("button");
+          cpCodeBtn.type = "button";
+          cpCodeBtn.className = "act-btn";
+          cpCodeBtn.textContent = "Copy Code";
+          cpCodeBtn.onclick = () => copyText(codeBody);
+          head.appendChild(badge);
+          head.appendChild(cpCodeBtn);
+
+          const pre = document.createElement("pre");
+          pre.textContent = codeBody;
+          box.appendChild(head);
+          box.appendChild(pre);
+          wrap.appendChild(box);
+        } else {
+          const bubble = document.createElement("div");
+          bubble.className = "bubble";
+          bubble.textContent = item.content || "...";
+          wrap.appendChild(bubble);
+        }
+
+        const acts = document.createElement("div");
+        acts.className = "actions";
+
+        if (item.role === "user") {
+          const cp = makeBtn("Copy", () => copyText(item.content));
+          const sh = makeBtn("Share", () => shareText(item.content));
+          acts.append(cp, sh);
+          if (idx === lastUserIdx) {
+            const ed = makeBtn("Edit", () => {
+              input.value = item.content;
+              input.focus();
+            });
+            acts.appendChild(ed);
+          }
+        } else {
+          const good = makeBtn("Good", async () => {
+            item.rating = "good";
+            await sendFeedback(item, "good", false);
+            renderMessages();
+            showToast("Saved Good feedback");
+          });
+          if (item.rating === "good") good.classList.add("active-good");
+
+          const bad = makeBtn("Bad", async () => {
+            item.rating = "bad";
+            await sendFeedback(item, "bad", false);
+            renderMessages();
+            showToast("Saved Bad feedback");
+          });
+          if (item.rating === "bad") bad.classList.add("active-bad");
+
+          const cp = makeBtn("Copy", () => copyText(item.content));
+          const sh = makeBtn("Share", () => shareText(item.content));
+          acts.append(good, bad, cp, sh);
+
+          if (idx === lastAsstIdx && item.promptRef && !busy) {
+            const rt = makeBtn("Retry", async () => {
+              await sendFeedback(item, "bad", true);
+              await runPrompt(item.promptRef, true, idx);
+            });
+            rt.classList.add("retry-btn");
+            acts.appendChild(rt);
+          }
+        }
+
+        wrap.appendChild(acts);
+        feed.appendChild(wrap);
+      });
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function makeBtn(label, onClick) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "act-btn";
+      b.textContent = label;
+      b.onclick = onClick;
+      return b;
+    }
+
+    async function runPrompt(promptText, isRetry = false, replaceAsstIdx = null) {
+      if (busy || !promptText.trim()) return;
+      busy = true;
+      sendBtn.disabled = true;
+      statusText.textContent = isRetry ? "Retrying (cache bypass)..." : "Generating...";
+
+      const pid = "p_" + Date.now();
+      if (!isRetry) {
+        messages.push({ id: pid, role: "user", content: promptText, promptRef: promptText });
+        messages.push({ id: pid, role: "assistant", content: "", promptRef: promptText, rating: null });
+      } else if (replaceAsstIdx !== null && messages[replaceAsstIdx]) {
+        messages[replaceAsstIdx].content = "";
+        messages[replaceAsstIdx].rating = null;
+      }
+      const targetIdx = isRetry && replaceAsstIdx !== null ? replaceAsstIdx : messages.length - 1;
+      renderMessages();
+
+      const historyPayload = messages
+        .slice(0, Math.max(0, targetIdx - 1))
+        .slice(-4)
+        .map(m => ({ role: m.role, content: m.content }));
+
+      try {
+        const res = await fetch("/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: sessionId,
+            stream: true,
+            retry: !!isRetry,
+            messages: [...historyPayload, { role: "user", content: promptText }]
+          })
+        });
+
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop() || "";
+          for (const ln of lines) {
+            if (!ln.startsWith("data: ")) continue;
+            const payload = ln.slice(6).trim();
+            if (payload === "[DONE]") continue;
+            try {
+              const obj = JSON.parse(payload);
+              const delta = obj.choices?.[0]?.delta?.content || "";
+              if (delta) {
+                messages[targetIdx].content += delta;
+                renderMessages();
+              }
+            } catch {}
+          }
+        }
+        statusText.textContent = "Ready";
+      } catch (err) {
+        messages[targetIdx].content = "Error: " + err.message;
+        statusText.textContent = "Error";
+      } finally {
+        busy = false;
+        sendBtn.disabled = false;
+        renderMessages();
+      }
+    }
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const txt = input.value.trim();
+      if (!txt || busy) return;
+      input.value = "";
+      runPrompt(txt, false, null);
+    });
+
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        form.dispatchEvent(new Event("submit"));
+      }
+    });
+  </script>
+</body>
+</html>
