@@ -448,6 +448,49 @@ def test_fix_all_v2_and_feedback_and_chat_ui():
     for marker in ("Copy", "Share", "Edit", "Good", "Bad", "Retry", "File:", "/v1/feedback"):
         assert marker in chat_html
 
+def test_web_both_tavily_and_duckduckgo_fallback():
+    import services.web_both as wb
+
+    assert wb.needs_fresh_web("aaj gold price kya hai?") is True
+    assert wb.needs_fresh_web("today Delhi weather") is True
+    assert wb.needs_fresh_web("Delhi me ghumne ki 3 jagah batao") is False
+    assert wb.needs_fresh_web("Express hello world API") is False
+
+    orig_t, orig_d, orig_f = wb.search_tavily, wb.search_duckduckgo, wb.fetch_page_text
+    try:
+        # 1. Tavily ok -> skips DuckDuckGo
+        ddg_called = []
+        wb.search_tavily = lambda q, max_results=3: {
+            "ok": True,
+            "source": "tavily",
+            "answer": "24K gold is Rs 78,000 per 10g today.",
+            "results": [{"title": "Gold Rate", "url": "https://example.com/gold", "snippet": "Rs 78,000"}],
+        }
+        wb.search_duckduckgo = lambda q, max_results=3: ddg_called.append(q) or {"ok": False}
+        res_t = wb.search_both("aaj gold price kya hai?")
+        assert res_t["used"] is True and res_t["source"] == "tavily"
+        assert "78,000" in res_t["answer"] and ddg_called == []
+        assert "Live Web Source (tavily)" in wb.format_web_context(res_t)
+
+        # 2. Tavily fails -> DuckDuckGo + first page text fallback
+        wb.search_tavily = lambda q, max_results=3: {"ok": False, "reason": "Tavily limit khatam"}
+        wb.search_duckduckgo = lambda q, max_results=3: {
+            "ok": True,
+            "source": "duckduckgo",
+            "results": [{"title": "Gold Live", "url": "https://ddg.example/gold", "snippet": ""}],
+        }
+        wb.fetch_page_text = lambda url: f"Fetched live text from {url}: Rs 78,100."
+        res_d = wb.search_both("aaj gold price kya hai?")
+        assert res_d["used"] is True and res_d["source"] == "duckduckgo"
+        assert "78,100" in res_d["answer"] and "limit khatam" in res_d["tavily_reason"]
+
+        # 3. Both fail -> fresh data nahi mila
+        wb.search_duckduckgo = lambda q, max_results=3: {"ok": False, "reason": "DuckDuckGo timeout"}
+        res_fail = wb.search_both("aaj gold price kya hai?")
+        assert res_fail["used"] is False and res_fail["message"] == "fresh data nahi mila"
+    finally:
+        wb.search_tavily, wb.search_duckduckgo, wb.fetch_page_text = orig_t, orig_d, orig_f
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -467,4 +510,5 @@ if __name__ == '__main__':
     test_universal_templates_and_validators()
     test_big_code_engine_5_steps()
     test_fix_all_v2_and_feedback_and_chat_ui()
+    test_web_both_tavily_and_duckduckgo_fallback()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

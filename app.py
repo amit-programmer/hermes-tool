@@ -130,6 +130,12 @@ from services.fix_all_v2 import (
     resolve_max_tokens_v2,
 )
 from services.fix_cutoff_speed_quality import resolve_max_tokens
+from services.web_both import (
+    format_web_context,
+    format_web_sources,
+    needs_fresh_web,
+    search_both,
+)
 from services.warmup_fix_v4 import warmup_model_on_startup, keep_warm_loop
 from services.coding_model_cpu_only_v3 import (
     get_coding_model,
@@ -521,19 +527,20 @@ async def handle_chat(
     if route == "identity":
         return "Mera naam Somi hai. Main tumhari AI Co-Founder hu. Tumhare har project, coding aur business logic me sath dungi."
 
-    # 3. Dual Router + Full-Prompt Cache (<5ms, zero prefix collision; retry=True bypasses cache)
+    # 3. Dual Router + Full-Prompt Cache (<5ms, zero prefix collision; retry / live web bypass cache)
     want = "coding" if is_coding(msg) else "nontech"
+    live_web = (want == "nontech") and needs_fresh_web(msg)
     effective_max = resolve_max_tokens_v2(want, msg)
     scoped_msg = get_cache_key(want, msg, effective_max)
-    if not retry:
+    if not retry and not live_web:
         cached = cache_manager.get(scoped_msg)
         if cached:
             logger.info(f"[Cache Hit:{want}] Immediate return for query: {msg[:30]}...")
             return cached
 
-    # 4. In-Flight Promise Deduplication (bypassed with timestamp key on retry=True)
-    cache_key = f"{scoped_msg}:retry:{time.time()}" if retry else scoped_msg
-    if not retry and cache_key in _inflight:
+    # 4. In-Flight Promise Deduplication (bypassed with timestamp key on retry / live web)
+    cache_key = f"{scoped_msg}:live:{time.time()}" if (retry or live_web) else scoped_msg
+    if not retry and not live_web and cache_key in _inflight:
         logger.info(f"[In-Flight Dedup] Awaiting active generation for: {msg[:30]}...")
         try:
             return await _inflight[cache_key]
@@ -592,13 +599,35 @@ async def handle_chat(
                             doc_text=doc_text,
                         )
                 else:
-                    ans = await safe_dual_manager.generate_nontech_v2(
-                        msg,
-                        max_tokens=effective_max,
-                        history=history_list,
-                        history_text=history_text,
-                        doc_text=doc_text,
-                    )
+                    web_res = None
+                    merged_doc = doc_text
+                    if live_web:
+                        logger.info(f"[WebBoth] Fetching live data for: {msg[:40]}...")
+                        web_res = await asyncio.to_thread(search_both, msg)
+                        if not web_res.get("used"):
+                            ans = "Fresh data nahi mila."
+                            if not future.done():
+                                future.set_result(ans)
+                            return ans
+                        web_ctx = format_web_context(web_res)
+                        merged_doc = f"{web_ctx}\n\n{doc_text}".strip() if doc_text else web_ctx
+
+                    try:
+                        ans = await safe_dual_manager.generate_nontech_v2(
+                            msg,
+                            max_tokens=effective_max,
+                            history=history_list,
+                            history_text=history_text,
+                            doc_text=merged_doc,
+                        )
+                    except Exception:
+                        if web_res and web_res.get("answer"):
+                            ans = web_res["answer"][:600]
+                        else:
+                            raise
+
+                    if web_res and web_res.get("used"):
+                        ans = (ans or "") + format_web_sources(web_res)
         except Exception as gen_err:
             logger.exception(f"Generation error: {gen_err}")
             ans = f"Model timeout / error ho gaya ({type(gen_err).__name__}: {str(gen_err)}). Dobara try karo ya chhota prompt bhejo."
@@ -610,7 +639,7 @@ async def handle_chat(
                 pass
 
         ans = sanitize_assistant_output(ans)
-        if ans:
+        if ans and not live_web:
             cache_manager.set(scoped_msg, ans)
 
         if not future.done():
@@ -674,8 +703,9 @@ async def chat_completions(req: ChatCompletionRequest):
         route_peek = identify_message(last_user_msg)
         is_fast_path = (
             route_peek in ("greeting", "identity")
-            or (not is_retry and cache_manager.has(scoped_peek))
+            or (not is_retry and not needs_fresh_web(last_user_msg) and cache_manager.has(scoped_peek))
             or (want_peek == "coding" and is_big_code_request(last_user_msg))
+            or (want_peek == "nontech" and needs_fresh_web(last_user_msg))
         )
 
         async def event_generator():
@@ -950,6 +980,25 @@ async def feedback_endpoint(req: Request):
 async def feedback_counts():
     """Return aggregate Good/Bad/Retry feedback counts."""
     return get_counts()
+
+
+@app.get('/v1/web-search')
+async def web_search_get(q: str):
+    """Run Tavily (main) -> DuckDuckGo (backup) live web search."""
+    query = (q or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query 'q' is required.")
+    return await asyncio.to_thread(search_both, query)
+
+
+@app.post('/v1/web-search')
+async def web_search_post(req: Request):
+    """Run Tavily (main) -> DuckDuckGo (backup) live web search."""
+    body = await req.json()
+    query = (body.get("query") or body.get("q") or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query is required.")
+    return await asyncio.to_thread(search_both, query)
 
 # --- File Extraction & Multipart Chat Endpoints (Zero Vector DB) ---
 

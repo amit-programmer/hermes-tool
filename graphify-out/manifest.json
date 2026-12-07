@@ -1,8 +1,8 @@
 {
   "app.py": {
-    "mtime": 1796548898.074809,
-    "seen": 1796549428.4751945,
-    "ast_hash": "966e6c29a2a155b5d3d2e47cd1f720f5",
+    "mtime": 1796653784.5096378,
+    "seen": 1796654597.7945323,
+    "ast_hash": "06eff358ebd5af8b94362062e28739c4",
     "semantic_hash": ""
   },
   "big_file_handler.py": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "tests/test_codegen.py": {
-    "mtime": 1796549142.802003,
-    "seen": 1796549428.4761932,
-    "ast_hash": "dd142292565661a29dd28c6c0c355793",
+    "mtime": 1796653902.8900084,
+    "seen": 1796654597.7945323,
+    "ast_hash": "bee0acc028ee625c84eb9e087e35642a",
     "semantic_hash": ""
   },
   "tests/test_codegen_service.py": {
@@ -363,6 +363,12 @@
     "mtime": 1796548749.9082024,
     "seen": 1796549428.4761932,
     "ast_hash": "92013c3d36c31013601c79fe9d9f3f39",
+    "semantic_hash": ""
+  },
+  "services/web_both.py": {
+    "mtime": 1796653403.9605718,
+    "seen": 1796654597.7945323,
+    "ast_hash": "5cd6a14c27f13629699071284051236b",
     "semantic_hash": ""
   }
 }
