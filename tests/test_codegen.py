@@ -108,7 +108,7 @@ def test_dual_model_manager():
             s0 = stop[0] if stop else ''
             return {'choices': [{'text': f't={temperature},m={max_tokens},rp={repeat_penalty},tp={top_p},s={s0}'}]}
     assert generate_dual(FakeDualLlama(), 'express', 'coding', max_tokens=128) == 't=0.1,m=512,rp=1.15,tp=0.9,s=<|end_of_text|>'
-    assert generate_dual(FakeDualLlama(), 'delhi', 'nontech', max_tokens=128) == 't=0.4,m=256,rp=1.1,tp=0.9,s=<|im_end|>'
+    assert generate_dual(FakeDualLlama(), 'delhi', 'nontech', max_tokens=128) == 't=0.4,m=256,rp=1.15,tp=0.9,s=<|im_end|>'
     assert "".join(stream_dual(FakeDualLlama(), 'delhi', 'nontech')) == 'India Gate'
 
 def test_safe_dual_manager_139_fix():
@@ -394,7 +394,8 @@ def test_fix_all_v2_and_feedback_and_chat_ui():
     assert "Give ONLY NEW items" in qp
     assert "<|im_end|>" in qstops and "<|endinput|>" in qstops
 
-    assert clean_nontech_output("1. Red Fort<|endinput|> In summary, both") == "1. Red Fort."
+    assert clean_nontech_output("1. Red Fort<|endinput|>junk") == "1. Red Fort"
+    assert clean_nontech_output("1. Red Fort In summary, both") == "1. Red Fort."
     assert is_truncated_v2("Delhi vs Jaipur: 1. Food or}", "nontech") is True
 
     cleaned_js = clean_coding_output(
@@ -491,6 +492,64 @@ def test_web_both_tavily_and_duckduckgo_fallback():
     finally:
         wb.search_tavily, wb.search_duckduckgo, wb.fetch_page_text = orig_t, orig_d, orig_f
 
+def test_16_fixes_and_neon_db():
+    import os
+    from router import is_coding
+    from services.security_middleware import is_blocked
+    from services.web_both import format_web_sources
+    from services.fix_all_issues import (
+        build_strict_cache_key,
+        clean_special_leaks,
+        dedup_sources,
+        format_history_for_route,
+        should_continue_nontech,
+    )
+    import services.neon_db as neon_db
+
+    # Issue 6: Router catches new Hinglish/web coding asks
+    for p in ("To-Do app banao", "landing page banao", "button banao html css", "python function error de raha fix karo"):
+        assert is_coding(p) is True, f"Expected coding for: {p}"
+
+    # Issue 5: Strict cache key differs across full prompt & web_hash
+    assert build_strict_cache_key("coding", "To-Do app banao") != build_strict_cache_key("coding", "Landing page banao")
+
+    # Issue 9: Strip leaked special tokens
+    assert clean_special_leaks("Hello dost<|user|>noise") == "Hello dost"
+
+    # Issue 10: Don't continue finished sentences + dedup sources
+    assert should_continue_nontech("Delhi historic city hai.") is False
+    assert should_continue_nontech("1. Red Fort and") is True
+    assert dedup_sources(["a", "b", "a"]) == ["a", "b"]
+    src_block = format_web_sources({
+        "source": "tavily",
+        "links": [
+            {"title": "Gold", "url": "https://g.com"},
+            {"title": "Gold", "url": "https://g.com"},
+        ],
+    })
+    assert src_block.count("https://g.com") == 1
+
+    # Issue 8: History limits (2 for coding/browser, 4 for nontech)
+    rows = [{"prompt": f"p{i}", "response": f"r{i}"} for i in range(10)]
+    assert len(format_history_for_route(rows, "coding")) == 4  # 2 turns * 2 msgs
+    assert len(format_history_for_route(rows, "nontech", is_browser=True)) == 4
+    assert len(format_history_for_route(rows, "nontech", is_browser=False)) == 8  # 4 turns * 2 msgs
+
+    # Issue 13: Scanner paths blocked cleanly
+    assert is_blocked("/config") is True
+    assert is_blocked("/api/secrets") is True
+
+    # Neon safe fallback when DATABASE_URL unset
+    prev_db = os.environ.pop("DATABASE_URL", None)
+    try:
+        assert neon_db.init_db() is False
+        assert neon_db.get_history("s1") == []
+        assert neon_db.get_stats() == {"db": "off"}
+        assert neon_db.save_chat("s1", "coding", "hi", "code") is None
+    finally:
+        if prev_db is not None:
+            os.environ["DATABASE_URL"] = prev_db
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -511,4 +570,5 @@ if __name__ == '__main__':
     test_big_code_engine_5_steps()
     test_fix_all_v2_and_feedback_and_chat_ui()
     test_web_both_tavily_and_duckduckgo_fallback()
+    test_16_fixes_and_neon_db()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

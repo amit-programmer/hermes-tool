@@ -122,6 +122,7 @@ from services.dual_model_manager_safe import (
 )
 from services.big_code_engine import is_big_code_request, run_big_code_workflow
 from services.feedback_store import get_counts, save_feedback
+from services.fix_all_issues import format_history_for_route, is_cache_enabled
 from services.fix_all_v2 import (
     clean_coding_output,
     clean_nontech_output,
@@ -130,6 +131,15 @@ from services.fix_all_v2 import (
     resolve_max_tokens_v2,
 )
 from services.fix_cutoff_speed_quality import resolve_max_tokens
+from services.neon_db import (
+    get_history as neon_get_history,
+    get_stats as neon_get_stats,
+    init_db as neon_init_db,
+    prune_old_sessions as neon_prune_sessions,
+    save_chat as neon_save_chat,
+    save_feedback as neon_save_feedback,
+    search_old_chats as neon_search_chats,
+)
 from services.web_both import (
     format_web_context,
     format_web_sources,
@@ -180,9 +190,9 @@ class LazyQueue:
 request_queue = LazyQueue(maxsize=10)
 
 GREETING_TEMPLATES = [
-    "Namaste! Main Somi hu, tumhara AI Co-Founder. Batao, aaj kis technical challenge ya architecture pe kaam karna hai?",
-    "Namaste Amit! Somi active hai. Throw any question, code challenge ya idea at me, let's get it done!",
-    "Hey! Somi here. Ready to build, optimize, and scale. Kisme help chahiye aaj?"
+    "Namaste! Main Somi hu. Batao, aaj kya help chahiye?",
+    "Namaste Amit! Somi active hai. Batao kisme help chahiye?",
+    "Hey! Somi here. Kisme help chahiye aaj?"
 ]
 
 # Configure logging
@@ -249,26 +259,40 @@ DEFAULT_SYSTEM_PROMPT = get_default_system_prompt()
 MAX_CONTEXT_BUDGET = 8192
 model_load_error = None
 
+async def _neon_session_prune_loop():
+    """Prune stale sessions from Neon every 1 hour (Issue #15)."""
+    while True:
+        try:
+            await asyncio.sleep(3600)
+            await asyncio.to_thread(neon_prune_sessions, 1)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+
 # --- FastAPI App Initialization with Lifespan & Bot-Blocking Middleware ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup & shutdown lifecycle: HF auth, V4 startup warmup, keep-warm loop, and auto-ping."""
+    """Startup & shutdown lifecycle: HF auth (single login), Neon init, V4 warmup, and auto-ping."""
     logger.info("Somi Multi-Model Gateway initialized in V4 Warm-Pool + Dual-Model CPU mode.")
     if HF_TOKEN:
         try:
             import huggingface_hub
-            huggingface_hub.login(token=HF_TOKEN, add_to_git_credential=False)
-            logger.info("Successfully authenticated with Hugging Face Hub using HF_TOKEN.")
+            if huggingface_hub.get_token() != HF_TOKEN:
+                huggingface_hub.login(token=HF_TOKEN, add_to_git_credential=False)
+                logger.info("Successfully authenticated with Hugging Face Hub using HF_TOKEN.")
         except Exception as e:
             logger.warning(f"HF Hub login note: {e}")
 
+    await asyncio.to_thread(neon_init_db)
     ping_task = asyncio.create_task(keep_alive_loop())
     warm_task = asyncio.create_task(keep_warm_loop())
     startup_warm_task = asyncio.create_task(warmup_model_on_startup())
+    prune_task = asyncio.create_task(_neon_session_prune_loop())
     try:
         yield
     finally:
-        for t in (ping_task, warm_task, startup_warm_task):
+        for t in (ping_task, warm_task, startup_warm_task, prune_task):
             t.cancel()
             try:
                 await t
@@ -285,10 +309,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_scan_hits: Dict[str, list] = {}
+
 @app.middleware("http")
 async def block_scan(request: Request, call_next):
-    """Immediately block secret scanner & path traversal probes (.env, .git, secrets.toml, ..)."""
-    if is_blocked(request.url.path) or is_blocked(request.url.query):
+    """Silent 404 + rate guard on scanner probes; ignore benign query noise on /v1/warmup."""
+    path = request.url.path
+    if path != "/v1/warmup" and (is_blocked(path) or is_blocked(request.url.query)):
+        ip = request.client.host if request.client else "unknown"
+        now = time.time()
+        hits = [ts for ts in _scan_hits.get(ip, []) if now - ts < 60.0]
+        hits.append(now)
+        _scan_hits[ip] = hits
+        if len(hits) > 30:
+            return JSONResponse({"ok": False}, status_code=429)
         return JSONResponse({"ok": False}, status_code=404)
     return await call_next(request)
 
@@ -480,11 +514,13 @@ async def _run_warmup():
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
 
 @app.get("/v1/warmup")
-async def warmup_get():
+async def warmup_get(request: Request):
+    """Ignore arbitrary bot query strings (?&&&&...) and warm active model."""
     return await _run_warmup()
 
 @app.post("/v1/warmup")
-async def warmup_post():
+async def warmup_post(request: Request):
+    """Ignore arbitrary bot query strings (?&&&&...) and warm active model."""
     return await _run_warmup()
 
 # --- Unified Chat Pipeline (In-Flight Promise, DiskCache, Hysteresis Routing) ---
@@ -503,44 +539,57 @@ async def handle_chat(
     doc_text: str = "",
     history_list: Optional[list] = None,
     retry: bool = False,
+    session_id: Optional[str] = None,
 ) -> str:
     """
-    Unified Central Brain Pipeline (V4 Warm Pool + Dual-Model CPU + Fix V2):
-    1. Greeting? -> <1ms Template
-    2. Identity? -> <1ms Template (Somi AI Co-Founder)
-    3. Router -> 'coding' (Granite 3B) vs 'nontech' (Qwen 1.5B)
-    4. Full-Prompt Model-Scoped Cache -> SHA256(want|prompt|max_tokens) (bypassed on retry=True)
-    5. Promise -> If same prompt+model is currently generating, await that future
-    6. DualModelManagerSafe -> Model-specific stops, ChatML/Granite prompts, cleanup + auto-continue
+    Unified Central Brain Pipeline (V4 Warm Pool + Dual-Model CPU + Fix V2 + Neon):
+    1. Greeting? -> <1ms Short Greeting (intro only once per session)
+    2. Identity? -> <1ms Short Identity
+    3. Router -> 'coding' (Granite 3B) vs 'nontech' (Qwen 1.5B) + Live Web Grounding
+    4. Full-Prompt Cache -> Controlled by CACHE_ENABLED (bypassed on retry or live web)
+    5. History Limit -> Strict 2 (coding/browser) or 4 (nontech), backed by Neon when enabled
+    6. Persist chat to Neon asynchronously at end
     """
     msg = (message or "").strip()
     if not msg:
         return ""
 
+    t_chat_start = time.time()
     route = identify_message(msg)
 
-    # 1. Fast-Path: Greeting (<1ms, no queue, zero model load)
+    # 1. Fast-Path: Greeting (<1ms, intro only on first turn of a session)
     if route == "greeting":
+        existing_hist = []
+        if session_id:
+            existing_hist = await asyncio.to_thread(neon_get_history, session_id, 1)
+            if not existing_hist:
+                sess_obj = session_memory_store.get_or_create(session_id)
+                if len(sess_obj.messages) > 1:
+                    existing_hist = [1]
+        if existing_hist:
+            return "Haan bolo! Aaj kya kaam karna hai?"
         return GREETING_TEMPLATES[0]
 
-    # 2. Fast-Path: Identity (<1ms, no queue, fixes Momi bug)
+    # 2. Fast-Path: Identity (<1ms, short non-repeating answer)
     if route == "identity":
-        return "Mera naam Somi hai. Main tumhari AI Co-Founder hu. Tumhare har project, coding aur business logic me sath dungi."
+        return "Main Somi hu. Tumhari coding aur AI assistant. Batao aaj kya banana hai?"
 
-    # 3. Dual Router + Full-Prompt Cache (<5ms, zero prefix collision; retry / live web bypass cache)
+    # 3. Dual Router + Full-Prompt Cache (respects CACHE_ENABLED; retry & live_web bypass cache)
     want = "coding" if is_coding(msg) else "nontech"
     live_web = (want == "nontech") and needs_fresh_web(msg)
     effective_max = resolve_max_tokens_v2(want, msg)
     scoped_msg = get_cache_key(want, msg, effective_max)
-    if not retry and not live_web:
+    cache_allowed = is_cache_enabled() and not retry and not live_web
+
+    if cache_allowed:
         cached = cache_manager.get(scoped_msg)
         if cached:
             logger.info(f"[Cache Hit:{want}] Immediate return for query: {msg[:30]}...")
             return cached
 
-    # 4. In-Flight Promise Deduplication (bypassed with timestamp key on retry / live web)
-    cache_key = f"{scoped_msg}:live:{time.time()}" if (retry or live_web) else scoped_msg
-    if not retry and not live_web and cache_key in _inflight:
+    # 4. In-Flight Promise Deduplication
+    cache_key = f"{scoped_msg}:live:{time.time()}" if (retry or live_web or not cache_allowed) else scoped_msg
+    if cache_allowed and cache_key in _inflight:
         logger.info(f"[In-Flight Dedup] Awaiting active generation for: {msg[:30]}...")
         try:
             return await _inflight[cache_key]
@@ -551,6 +600,15 @@ async def handle_chat(
     future = loop.create_future()
     _inflight[cache_key] = future
 
+    # Load bounded history from Neon if connected (2 coding/browser, 4 nontech)
+    bounded_history = format_history_for_route(history_list or [], want, is_browser=live_web)
+    if session_id:
+        neon_limit = 2 if (want == "coding" or live_web) else 4
+        neon_rows = await asyncio.to_thread(neon_get_history, session_id, neon_limit)
+        if neon_rows:
+            bounded_history = format_history_for_route(neon_rows, want, is_browser=live_web)
+
+    web_source_used = ""
     try:
         effective_max = max(effective_max, resolve_max_tokens(want, max_tokens))
 
@@ -561,7 +619,8 @@ async def handle_chat(
             if fast_res.get("ok") and fast_res.get("text"):
                 ans = sanitize_assistant_output(fast_res["text"])
                 if ans:
-                    cache_manager.set(scoped_msg, ans)
+                    if cache_allowed:
+                        cache_manager.set(scoped_msg, ans)
                     if not future.done():
                         future.set_result(ans)
                     return ans
@@ -609,6 +668,7 @@ async def handle_chat(
                             if not future.done():
                                 future.set_result(ans)
                             return ans
+                        web_source_used = web_res.get("source", "")
                         web_ctx = format_web_context(web_res)
                         merged_doc = f"{web_ctx}\n\n{doc_text}".strip() if doc_text else web_ctx
 
@@ -616,7 +676,7 @@ async def handle_chat(
                         ans = await safe_dual_manager.generate_nontech_v2(
                             msg,
                             max_tokens=effective_max,
-                            history=history_list,
+                            history=bounded_history,
                             history_text=history_text,
                             doc_text=merged_doc,
                         )
@@ -639,8 +699,22 @@ async def handle_chat(
                 pass
 
         ans = sanitize_assistant_output(ans)
-        if ans and not live_web:
+        if cache_allowed and ans:
             cache_manager.set(scoped_msg, ans)
+
+        elapsed_ms = int((time.time() - t_chat_start) * 1000)
+        model_label = "Granite-3B" if want == "coding" else "Qwen-1.5B"
+        await asyncio.to_thread(
+            neon_save_chat,
+            session_id or "default",
+            want,
+            msg,
+            ans or "",
+            model_label,
+            web_source_used,
+            len((ans or "").split()),
+            elapsed_ms,
+        )
 
         if not future.done():
             future.set_result(ans)
@@ -686,14 +760,15 @@ async def chat_completions(req: ChatCompletionRequest):
         session.add_message("user", last_user_msg)
         doc_text = (session.get_pinned_context_block() or "")[:FAST_SETTINGS.get("doc_max_chars", 1200)]
 
-    hist_list = [
-        {"role": m.role, "content": m.content.strip()}
-        for m in req.messages[:-1][-4:]
-        if m.content
-    ]
-    hist_turns = [f"{h['role']}:{h['content']}" for h in hist_list[-FAST_SETTINGS.get("history_limit", 2):]]
-    history_text = "\n".join(hist_turns)[-600:]
     want_peek = "coding" if is_coding(last_user_msg) else "nontech"
+    live_peek = (want_peek == "nontech") and needs_fresh_web(last_user_msg)
+    hist_list = format_history_for_route(
+        [{"role": m.role, "content": m.content.strip()} for m in req.messages[:-1] if m.content],
+        want_peek,
+        is_browser=live_peek,
+    )
+    hist_turns = [f"{h['role']}:{h['content']}" for h in hist_list[-2:]]
+    history_text = "\n".join(hist_turns)[-600:]
     eff_max = resolve_max_tokens_v2(want_peek, last_user_msg)
 
     # 1. Real-time Streaming (SSE): Instant on fast-path/cache, true token-by-token on Dual CPU
@@ -703,9 +778,9 @@ async def chat_completions(req: ChatCompletionRequest):
         route_peek = identify_message(last_user_msg)
         is_fast_path = (
             route_peek in ("greeting", "identity")
-            or (not is_retry and not needs_fresh_web(last_user_msg) and cache_manager.has(scoped_peek))
+            or (is_cache_enabled() and not is_retry and not live_peek and cache_manager.has(scoped_peek))
             or (want_peek == "coding" and is_big_code_request(last_user_msg))
-            or (want_peek == "nontech" and needs_fresh_web(last_user_msg))
+            or live_peek
         )
 
         async def event_generator():
@@ -731,6 +806,7 @@ async def chat_completions(req: ChatCompletionRequest):
                         doc_text=doc_text,
                         history_list=hist_list,
                         retry=is_retry,
+                        session_id=req.session_id,
                     )
                     if session and ans:
                         session.add_message("assistant", ans)
@@ -780,9 +856,21 @@ async def chat_completions(req: ChatCompletionRequest):
                     else:
                         full_text = clean_coding_output(raw_joined, detect_filename(last_user_msg))
                     if full_text:
-                        cache_manager.set(scoped_peek, full_text)
+                        if is_cache_enabled() and not live_peek:
+                            cache_manager.set(scoped_peek, full_text)
                         if session:
                             session.add_message("assistant", full_text)
+                        await asyncio.to_thread(
+                            neon_save_chat,
+                            req.session_id or "default",
+                            want_peek,
+                            last_user_msg,
+                            full_text,
+                            "Granite-3B" if want_peek == "coding" else "Qwen-1.5B",
+                            "",
+                            len(full_text.split()),
+                            0,
+                        )
 
                 final_chunk = {
                     "id": completion_id,
@@ -833,6 +921,7 @@ async def chat_completions(req: ChatCompletionRequest):
         doc_text=doc_text,
         history_list=hist_list,
         retry=is_retry,
+        session_id=req.session_id,
     )
     duration = time.time() - start_t
 
@@ -867,7 +956,7 @@ async def chat_completions(req: ChatCompletionRequest):
             "execution_time_seconds": round(duration, 3),
             "route": str(identify_message(last_user_msg)),
             "model_used": want_peek,
-            "cached": cache_manager.has(scoped_peek)
+            "cached": is_cache_enabled() and (not is_retry) and (not live_peek) and cache_manager.has(scoped_peek)
         }
     }
     if req.session_id:
@@ -890,7 +979,12 @@ async def direct_chat_endpoint(req: DirectChatRequest):
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     t0 = time.time()
-    answer = await handle_chat(msg, max_tokens=req.max_tokens or 300, retry=bool(req.retry))
+    answer = await handle_chat(
+        msg,
+        max_tokens=req.max_tokens or 300,
+        retry=bool(req.retry),
+        session_id=req.session_id,
+    )
     latency_ms = (time.time() - t0) * 1000.0
 
     want_msg = "coding" if is_coding(msg) else "nontech"
@@ -899,7 +993,7 @@ async def direct_chat_endpoint(req: DirectChatRequest):
         "answer": answer,
         "route": str(identify_message(msg)),
         "model_used": want_msg,
-        "cached": (not bool(req.retry)) and cache_manager.has(v2_key),
+        "cached": is_cache_enabled() and (not bool(req.retry)) and cache_manager.has(v2_key),
         "latency_ms": round(latency_ms, 2)
     }
 
@@ -964,7 +1058,7 @@ async def serve_chat_v2_page():
 
 @app.post('/v1/feedback')
 async def feedback_endpoint(req: Request):
-    """Save Good/Bad/Retry feedback without touching any external database."""
+    """Save Good/Bad/Retry feedback to JSONL and Neon Postgres when configured."""
     body = await req.json()
     res = save_feedback(
         body.get("prompt_id", ""),
@@ -973,6 +1067,15 @@ async def feedback_endpoint(req: Request):
         body.get("rating", ""),
         body.get("retry", False),
     )
+    if res.get("ok"):
+        await asyncio.to_thread(
+            neon_save_feedback,
+            body.get("session_id", "default"),
+            body.get("message_id"),
+            body.get("rating", ""),
+            body.get("prompt_text", ""),
+            body.get("response_text", ""),
+        )
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
 
@@ -980,6 +1083,23 @@ async def feedback_endpoint(req: Request):
 async def feedback_counts():
     """Return aggregate Good/Bad/Retry feedback counts."""
     return get_counts()
+
+
+@app.get('/v1/stats')
+async def stats_endpoint():
+    """Return Neon Postgres analytics and local feedback counts."""
+    neon_stats = await asyncio.to_thread(neon_get_stats)
+    return {"neon": neon_stats, "feedback": get_counts(), "cache_enabled": is_cache_enabled()}
+
+
+@app.get('/v1/chats/search')
+async def search_chats_endpoint(q: str, limit: int = 5):
+    """Search past persisted chats in Neon Postgres."""
+    query = (q or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query 'q' is required.")
+    rows = await asyncio.to_thread(neon_search_chats, query, min(max(limit, 1), 20))
+    return {"query": query, "results": rows}
 
 
 @app.get('/v1/web-search')

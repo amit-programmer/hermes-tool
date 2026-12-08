@@ -16,6 +16,10 @@ from services.code_validator import (
     is_code_truncated,
     stitch_continuation,
 )
+from services.fix_all_issues import (
+    clean_special_leaks,
+    format_history_for_route,
+)
 from services.fix_all_v2 import (
     CODING_STOPS,
     NONTECH_STOPS,
@@ -112,7 +116,7 @@ def _v2_sampling_and_stops(
             "max_tokens": max(int(max_tokens or 0), base["max_tokens"]),
             "temperature": 0.4 if temp_override is None else temp_override,
             "top_p": 0.9,
-            "repeat_penalty": 1.1,
+            "repeat_penalty": 1.15,
             "stop": list(stops_override or NONTECH_STOPS),
         }
     return {
@@ -275,16 +279,17 @@ class DualModelManagerSafe:
         from llama_cpp import Llama
 
         threads = int(os.getenv("CPU_THREADS", str(CPU_THREADS)))
+        ctx_size = 4096 if want_norm == "nontech" else 2048
         self.current = Llama(
             model_path=path,
-            n_ctx=2048,
+            n_ctx=ctx_size,
             n_threads=threads,
             n_batch=128,
             verbose=False,
         )
         self.current_type = want_norm
         logger.info(
-            f"DualModel loaded safely: {want_norm} n_ctx=2048 n_batch=128 threads={threads}"
+            f"DualModel loaded safely: {want_norm} n_ctx={ctx_size} n_batch=128 threads={threads}"
         )
         return self.current
 
@@ -360,7 +365,7 @@ class DualModelManagerSafe:
                     stops,
                     0.4,
                 )
-                raw_no_tok = _SPECIAL.sub("", raw).strip()
+                raw_no_tok = _SPECIAL.sub("", clean_special_leaks(raw)).strip()
                 text = clean_nontech_output(raw)
                 if is_truncated_v2(raw_no_tok, "nontech"):
                     logger.info("[AutoContinue-NonTech] Output truncated; running 1 continue pass...")
@@ -601,7 +606,7 @@ class DualModelManagerSafe:
     async def warm(self, want: str = "coding") -> bool:
         """Run a 1-token warmup if idle; skip safely if an operation is already running."""
         if self.is_busy:
-            logger.info("[WarmupSafe] Skipping warm tick: model is currently busy.")
+            logger.debug("[WarmupSafe] Skipping warm tick: model is currently busy.")
             return False
         async with self.gen_lock:
             self._active_ops += 1

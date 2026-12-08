@@ -1,8 +1,8 @@
 {
   "app.py": {
-    "mtime": 1796653784.5096378,
-    "seen": 1796654597.7945323,
-    "ast_hash": "06eff358ebd5af8b94362062e28739c4",
+    "mtime": 1796747962.3088217,
+    "seen": 1796748312.5711484,
+    "ast_hash": "042b25a1af95246f2b07ae1812377a48",
     "semantic_hash": ""
   },
   "big_file_handler.py": {
@@ -36,9 +36,9 @@
     "semantic_hash": ""
   },
   "router.py": {
-    "mtime": 1796309553.2956178,
-    "seen": 1796309680.744139,
-    "ast_hash": "f99f929803c7d2d7063b6772bfed0e5e",
+    "mtime": 1796746855.7275372,
+    "seen": 1796748312.5771456,
+    "ast_hash": "a2526832f5e34ee69066c1718a2f5f86",
     "semantic_hash": ""
   },
   "security_check.py": {
@@ -60,15 +60,15 @@
     "semantic_hash": ""
   },
   "readme.md": {
-    "mtime": 1795352374.2298083,
-    "seen": 1795617821.8942666,
-    "ast_hash": "4cbfada9ea04b381e1fb29d9453b4630",
+    "mtime": 1796746843.7305434,
+    "seen": 1796748312.6065156,
+    "ast_hash": "58a358ab37bcba4da859ed81d52cfd62",
     "semantic_hash": ""
   },
   "requirements.txt": {
-    "mtime": 1796309379.77398,
-    "seen": 1796309680.744139,
-    "ast_hash": "69f6c390102194a73b28681105bd0585",
+    "mtime": 1796746848.4276886,
+    "seen": 1796748312.6065156,
+    "ast_hash": "532ba07dce564c5dc07eaeaaee1d86eb",
     "semantic_hash": ""
   },
   "chat_memory.py": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "tests/test_codegen.py": {
-    "mtime": 1796653902.8900084,
-    "seen": 1796654597.7945323,
-    "ast_hash": "bee0acc028ee625c84eb9e087e35642a",
+    "mtime": 1796748140.7239113,
+    "seen": 1796748312.5906746,
+    "ast_hash": "0a28eb6a36b986f960bb80ebc5e62da7",
     "semantic_hash": ""
   },
   "tests/test_codegen_service.py": {
@@ -210,9 +210,9 @@
     "semantic_hash": ""
   },
   "services/security_middleware.py": {
-    "mtime": 1796222081.8814435,
-    "seen": 1796223374.6998327,
-    "ast_hash": "6ad0e501a15015abe47f89a05e45327b",
+    "mtime": 1796746857.2091959,
+    "seen": 1796748312.5896738,
+    "ast_hash": "80d740f8686c1fbb4ccff5da916528a2",
     "semantic_hash": ""
   },
   "CRON_SETUP.md": {
@@ -264,9 +264,9 @@
     "semantic_hash": ""
   },
   "services/warmup_fix_v4.py": {
-    "mtime": 1796402242.2191703,
-    "seen": 1796479218.687231,
-    "ast_hash": "5c12ec27d201b895f1f1a114d1318d4a",
+    "mtime": 1796746863.8135433,
+    "seen": 1796748312.5896738,
+    "ast_hash": "f38ee36c8cea9c2a321f238b4335552f",
     "semantic_hash": ""
   },
   "BEST_ARCHITECTURE_CPU_V4.md": {
@@ -288,9 +288,9 @@
     "semantic_hash": ""
   },
   "services/dual_model_manager_safe.py": {
-    "mtime": 1796549175.1668603,
-    "seen": 1796549428.4761932,
-    "ast_hash": "8b2b40744221fdd8a5c8928eab8e83e7",
+    "mtime": 1796746920.853218,
+    "seen": 1796748312.5866742,
+    "ast_hash": "f748ee7b4b64f6ee4d4e436f941065fa",
     "semantic_hash": ""
   },
   "FIX_EXIT_139_SEGFAULT.md": {
@@ -348,9 +348,9 @@
     "semantic_hash": ""
   },
   "services/fix_all_v2.py": {
-    "mtime": 1796548623.585679,
-    "seen": 1796549428.4761932,
-    "ast_hash": "cca1d59c7e235d05b7aaa32ca0c5835e",
+    "mtime": 1796746888.6599061,
+    "seen": 1796748312.5876758,
+    "ast_hash": "3e564b8d6d2b766132da4ff70d00adb1",
     "semantic_hash": ""
   },
   "PATCH_STEPS.md": {
@@ -366,9 +366,27 @@
     "semantic_hash": ""
   },
   "services/web_both.py": {
-    "mtime": 1796653403.9605718,
-    "seen": 1796654597.7945323,
-    "ast_hash": "5cd6a14c27f13629699071284051236b",
+    "mtime": 1796746885.9208512,
+    "seen": 1796748312.5896738,
+    "ast_hash": "835c54a4f9cbf1a7888df46a3eaa65a5",
+    "semantic_hash": ""
+  },
+  "services/fix_all_issues.py": {
+    "mtime": 1796746921.7024856,
+    "seen": 1796748312.5876758,
+    "ast_hash": "2fd695fde6e417149c8f3f9e6e90eea2",
+    "semantic_hash": ""
+  },
+  "services/neon_db.py": {
+    "mtime": 1796746586.4237754,
+    "seen": 1796748312.5896738,
+    "ast_hash": "672fbd4a328237dac9f46c0989288d9b",
+    "semantic_hash": ""
+  },
+  "NEON_AND_ALL_FIX_GUIDE.md": {
+    "mtime": 1796746593.0350704,
+    "seen": 1796748312.6035209,
+    "ast_hash": "f1c663aa7a27e6edf30516603b422550",
     "semantic_hash": ""
   }
 }

@@ -11,6 +11,10 @@ BLOCKED_PATHS = [
     ".aws",
     "phpinfo",
     ".ssh",
+    "/config",
+    "/openapi.json",
+    "/docs",
+    "/redoc",
 ]
 
 
@@ -19,6 +23,8 @@ def is_blocked(path: str) -> bool:
     if not path:
         return False
     low = path.lower()
+    if low == "/api" or low.startswith("/api/"):
+        return True
     for b in BLOCKED_PATHS:
         if b in low:
             return True

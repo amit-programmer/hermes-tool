@@ -175,18 +175,21 @@ def format_web_context(web_res: dict) -> str:
 
 
 def format_web_sources(web_res: dict) -> str:
-    """Format concise citation links appended to live web answers."""
+    """Format deduplicated citation links appended once to live web answers (Issue #10)."""
     links = (web_res or {}).get("links") or []
     if not links:
         return ""
     src = web_res.get("source", "web")
-    lines = [f"\n\nSources ({src}):"]
+    raw_items = []
     for item in links[:3]:
-        title = item.get("title") or item.get("url") or "Source"
-        url = item.get("url") or ""
+        title = (item.get("title") or item.get("url") or "Source").strip()
+        url = (item.get("url") or "").strip()
         if url:
-            lines.append(f"- {title}: {url}")
-    return "\n".join(lines)
+            raw_items.append(f"- {title}: {url}")
+    deduped = list(dict.fromkeys(raw_items))
+    if not deduped:
+        return ""
+    return f"\n\nSources ({src}):\n" + "\n".join(deduped)
 
 
 if __name__ == "__main__":

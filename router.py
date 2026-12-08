@@ -25,9 +25,12 @@ IDENTITY_KEYWORDS = [
 CODING_KEYWORDS = [
     "code", "python", "javascript", "typescript", "java", "c++", "rust",
     "function", "class", "def ", "class ", "async", "await", "import",
-    "bug", "error", "traceback", "exception", "api", "json", "endpoint",
+    "bug", "error", "error de raha", "fix karo", "traceback", "exception",
+    "api", "json", "endpoint", "route", "middleware", "component",
     "html", "css", "sql", "database", "query", "regex", "algorithm",
-    "script", "unittest", "pytest", "fastapi", "docker", "git", "syntax"
+    "script", "unittest", "pytest", "fastapi", "flask", "django",
+    "node", "express", "react", "mongodb", "mongoose", "docker", "git",
+    "syntax", "app banao", "landing page", "button banao", "website banao", "todo",
 ]
 
 LOGICAL_KEYWORDS = [

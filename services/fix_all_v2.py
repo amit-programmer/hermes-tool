@@ -6,26 +6,26 @@ Purani UI ko touch mat karna. Isko app.py / dual_model_manager_safe.py me import
 import hashlib
 import re
 
-# ---------- 1. SYSTEM PROMPTS ----------
+from services.fix_all_issues import (
+    build_strict_cache_key,
+    clean_special_leaks,
+    should_continue_nontech,
+)
 
-NONTECH_SYSTEM = """You are Somi, a helpful assistant.
-Rules:
-1. Answer in SAME language as user. If user writes Hinglish (Hindi in Roman script like 'batao, ghumne, banao'), answer in Hinglish. If user writes English, answer in English. Never switch to pure English when user asked in Hinglish.
-2. Never repeat previous answer. If user says 'inke alawa / alag / nayi / aur batao', give COMPLETELY NEW items. Do not repeat old items.
-3. Always complete the answer. Never stop mid-sentence. If asked for N items, give exactly N items, numbered 1..N.
-4. Never output special tokens like <|im_end|>, <|endinput|>, <|endoftext|>, <} or similar.
-5. Do not mention rivers (Ganga/Yamuna/Indus) unless user actually asked about rivers. Delhi ghumne ki jagah = Red Fort, India Gate, Qutub Minar, Humayun Tomb, Lotus Temple, Akshardham, Chandni Chowk, Connaught Place, Lodhi Garden, Hauz Khas - not rivers.
-6. For plan/compare, give full structure and finish with conclusion line. Do not leave hanging words like 'or', 'both', 'and'.
-7. Keep answer short but complete. No extra lecture."""
+# ---------- 1. SYSTEM PROMPTS (Short & Direct - Issue #7) ----------
 
-CODING_SYSTEM = """You are Somi, expert coding assistant.
+NONTECH_SYSTEM = """Tu Somi hai, helpful dost. Hindi/Hinglish me jawab de (ya English agar user English me puche).
 Rules:
-1. Output ONLY code in ONE code block. No explanation before or after. No 'Sure, here is', no 'This code does', no 'Note that'.
-2. ONE file only, complete code, all brackets closed. Never output 'Here is corrected code' second block.
-3. First line of code must be filename comment. Example JS: // File: app.js , Python: # File: app.py
-4. Use modern syntax. Node 20 ESM = import/export. Python 3.11 = clean code.
-5. Do not invent DB models that user did not ask. If user asks routes, give routes only, with in-memory array, no User.find() unless Mongoose asked.
-6. Complete all functions. No '...', no TODO, no placeholder."""
+1. Prompt dobara mat likh, apna intro mat dohara, seedha jawab de.
+2. 'inke alawa / nayi' bolne par pichhle items mat dohara.
+3. Jawab poora likh aur '.' par khatam kar. <|im_end|>, <|user|>, <|endinput|> mat likh.
+4. Bina puche Ganga/Yamuna/Indus rivers mat likh."""
+
+CODING_SYSTEM = """Tu Somi hai, coding expert.
+Rules:
+1. Pehli line me File: naam.js ya naam.py comment likh, phir sirf ek code block me poora working code de.
+2. Koi explanation mat likh, 'Here is corrected code' mat likh, saare brackets close kar.
+3. Node 20 ESM (import/export) aur Python 3.11 use kar. TODO ya placeholder mat chhod."""
 
 CODING_STOPS = ["<|end_of_text|>", "<|end|>", "<|endinput|>"]
 NONTECH_STOPS = ["<|im_end|>", "<|endoftext|>", "<|endinput|>"]
@@ -72,10 +72,8 @@ def filename_comment(filename: str) -> str:
 # ---------- 3. CACHE KEY - FULL PROMPT, NOT PREFIX ----------
 
 
-def get_cache_key(model_type: str, prompt: str, max_tokens: int) -> str:
-    norm = re.sub(r"\s+", " ", (prompt or "").strip().lower())
-    raw = f"{model_type}|{norm}|{max_tokens}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+def get_cache_key(model_type: str, prompt: str, max_tokens: int = 0, web_hash: str = "") -> str:
+    return build_strict_cache_key(model_type, prompt, f"{max_tokens}|{web_hash}")
 
 
 # ---------- 4. MAX TOKENS - BREAK FIX ----------
@@ -87,12 +85,10 @@ def resolve_max_tokens_v2(route: str, prompt: str) -> int:
         if any(k in p for k in ["10 ", "10 routes", "integrate", "full", "complete project", "crud"]):
             return 700
         return 512
-    # nontech
+    # nontech (Issue #11: default 400 tokens, 600 for 10 items / compare / plan)
     if any(k in p for k in ["10 jagah", "10 ", "compare", "plan", "1 din", "proper explanation", "5 point", "5 "]):
         return 600
-    if "3 jagah" in p or "short" in p:
-        return 400
-    return 512
+    return 400
 
 
 # ---------- 5. PROMPT BUILDERS - ALAG FORMAT, ALAG STOP ----------
@@ -149,7 +145,8 @@ _SPECIAL = re.compile(r"<\|.*?\|>|<\|end.*?\|>|<\}|\{\s*$")
 def clean_nontech_output(text: str) -> str:
     if not text:
         return text
-    t = _SPECIAL.sub("", text)
+    t = clean_special_leaks(text)
+    t = _SPECIAL.sub("", t)
     t = re.sub(r"\s+(or|both|and|In summary, both)\s*$", ".", t.strip())
     t = t.strip()
     t = re.sub(r"\n{3,}", "\n\n", t)
@@ -159,7 +156,8 @@ def clean_nontech_output(text: str) -> str:
 def clean_coding_output(text: str, filename: str) -> str:
     if not text:
         return text
-    t = _SPECIAL.sub("", text)
+    t = clean_special_leaks(text)
+    t = _SPECIAL.sub("", t)
     blocks = re.findall(r"```(?:\w+)?\n(.*?)```", t, flags=re.DOTALL)
     if blocks:
         t = max(blocks, key=len)
@@ -208,15 +206,8 @@ def is_truncated_v2(text: str, route: str) -> bool:
             return True
         return False
 
-    # nontech
-    if t.endswith((" or", " both", " and", " or}", "In summary, both")):
-        return True
-    last = t.split("\n")[-1].strip()
-    if len(last) > 5 and last[-1] not in (".", "!", "?", ":", ")", "]"):
-        if len(t) < 50:
-            return True
-        return True if not last.endswith((".", "!", "?")) else False
-    return False
+    # nontech (Issue #10: only continue if mid-sentence and not ending on . ? !)
+    return should_continue_nontech(t)
 
 
 def build_continue_prompt(route: str, prev_text: str, user_prompt: str) -> str:

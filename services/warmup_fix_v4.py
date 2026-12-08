@@ -35,7 +35,7 @@ async def keep_warm_loop():
             await asyncio.sleep(interval_sec)
             from services.dual_model_manager_safe import safe_dual_manager as dual_manager
             if dual_manager.is_busy:
-                logger.info("[KeepWarm V4] Skipping warm tick: model is busy.")
+                logger.debug("[KeepWarm V4] Skipping warm tick: model is busy.")
                 continue
             target = dual_manager.current_type or "coding"
             warmed = await dual_manager.warm(target)
