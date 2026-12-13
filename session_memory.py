@@ -274,3 +274,36 @@ class SessionMemoryStore:
 # Global Singleton Instance (Fast Mode: 4-turn rolling history)
 session_memory_store = SessionMemoryStore(default_max_turns=DEFAULT_HISTORY_LIMIT)
 
+# Per-session pending correction reasons from Bad feedback ("Send + Fix Karo")
+_corrections: Dict[str, str] = {}
+_corrections_lock = threading.Lock()
+
+
+def save_session_correction(session_id: str, reason: str) -> None:
+    """Store latest Bad feedback reason for a session so the next generation fixes it."""
+    sid = (session_id or "").strip()
+    clean_reason = (reason or "").strip()
+    if not sid or not clean_reason:
+        return
+    with _corrections_lock:
+        _corrections[sid] = clean_reason[:500]
+
+
+def get_session_correction(session_id: Optional[str]) -> str:
+    """Return pending correction reason for a session, or empty string."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return ""
+    with _corrections_lock:
+        return _corrections.get(sid, "")
+
+
+def clear_session_correction(session_id: Optional[str]) -> None:
+    """Clear pending one-shot correction reason after it has been applied."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return
+    with _corrections_lock:
+        _corrections.pop(sid, None)
+
+

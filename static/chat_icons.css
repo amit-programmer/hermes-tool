@@ -1,0 +1,77 @@
+.msg-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.msg-actions button {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 20px;
+  border: 1px solid #d1d5db;
+  background: #ffffff;
+  color: #111827;
+  cursor: pointer;
+  line-height: 1.3;
+}
+.msg-actions button:hover {
+  border-color: #111827;
+}
+.msg-actions button.active {
+  background: #111827;
+  color: #ffffff;
+  border-color: #111827;
+}
+.bad-box {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.bad-box select,
+.bad-box input {
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid #d1d5db;
+  background: #ffffff;
+  color: #111827;
+}
+.bad-box button {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid #0f7a4d;
+  background: #0f7a4d;
+  color: #ffffff;
+  cursor: pointer;
+}
+.edit-inline-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+.edit-inline-wrap textarea {
+  width: 100%;
+  min-height: 70px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid #d1d5db;
+  font-family: inherit;
+  font-size: 13px;
+}
+.edit-inline-actions {
+  display: flex;
+  gap: 6px;
+}
+.share-note-pill {
+  margin-top: 6px;
+  font-size: 12px;
+}
+.share-note-pill a {
+  color: #0f7a4d;
+  font-weight: 600;
+  text-decoration: underline;
+}

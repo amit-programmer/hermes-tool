@@ -664,6 +664,28 @@ def test_notes_and_feedback_learning():
             assert loaded is not None and loaded["title"] == "Explain Express"
             html_out = notes_store.render_note_html(loaded)
             assert "Somi" in html_out and "Explain Express" in html_out and "Download .md" in html_out
+
+            # 4. Gradio /v1/share store + requirements build fix + session corrections + static icons
+            import services.share_store as share_store
+            from session_memory import save_session_correction, get_session_correction, clear_session_correction
+
+            orig_share_dir = share_store.SHARE_DIR
+            try:
+                share_store.SHARE_DIR = str(Path(td) / "share")
+                sid = share_store.create_share("Calculator", "def add(a,b): return a+b")
+                loaded_share = share_store.get_share(sid)
+                assert loaded_share is not None and loaded_share["prompt"] == "Calculator"
+                assert "def add" in loaded_share["response"]
+            finally:
+                share_store.SHARE_DIR = orig_share_dir
+
+            save_session_correction("s_corr", "Python me do")
+            assert get_session_correction("s_corr") == "Python me do"
+            clear_session_correction("s_corr")
+            assert get_session_correction("s_corr") == ""
+
+            assert "gradio" not in Path("requirements.txt").read_text(encoding="utf-8").lower()
+            assert Path("static/chat_icons.js").exists() and Path("static/chat_icons.css").exists()
     finally:
         fb_store._FILE = orig_fb
         notes_store._NOTES_FILE = orig_notes

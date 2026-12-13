@@ -99,7 +99,15 @@ except ImportError:
 load_dotenv()
 
 # Import Short-Term Memory and Document Working Memory Store
-from session_memory import SessionMemoryStore, session_memory_store, PinnedDocument, SessionState
+from session_memory import (
+    PinnedDocument,
+    SessionMemoryStore,
+    SessionState,
+    clear_session_correction,
+    get_session_correction,
+    save_session_correction,
+    session_memory_store,
+)
 
 # Security, Caching, and Big File Chunking Modules
 from security_check import check_file, MAX_SIZE as MAX_FILE_SIZE
@@ -123,6 +131,8 @@ from services.dual_model_manager_safe import (
 from services.big_code_engine import is_big_code_request, run_big_code_workflow
 from services.feedback_store import get_counts, get_session_guidance, save_feedback
 from services.notes_store import create_shared_note, get_shared_note, render_note_html
+from services.share_store import create_share, get_share
+import html as html_lib
 from services.fix_all_issues import format_history_for_route, is_cache_enabled
 from services.fix_all_v2 import (
     clean_coding_output,
@@ -615,6 +625,11 @@ async def handle_chat(
 
     # 3. Dual Router + Full-Prompt Cache (respects CACHE_ENABLED; retry, live_web & doc_text bypass cache)
     reason_txt = (feedback_reason or "").strip()
+    if not reason_txt and session_id:
+        pending_corr = get_session_correction(session_id)
+        if pending_corr:
+            reason_txt = pending_corr
+            clear_session_correction(session_id)
     if reason_txt:
         retry = True
     guidance_lines = []
@@ -1135,23 +1150,29 @@ async def feedback_endpoint(req: Request):
     body = await req.json()
     sid = body.get("session_id", "default")
     reason = body.get("reason", "")
+    rating = (body.get("rating") or "").strip().lower()
+    prompt_val = body.get("prompt_text") or body.get("prompt") or ""
+    resp_val = body.get("response_text") or body.get("response") or ""
+    prompt_id = body.get("prompt_id") or f"fb_{int(time.time() * 1000)}"
     res = save_feedback(
-        body.get("prompt_id", ""),
-        body.get("prompt_text", ""),
-        body.get("response_text", ""),
-        body.get("rating", ""),
+        prompt_id,
+        prompt_val,
+        resp_val,
+        rating,
         body.get("retry", False),
         reason=reason,
         session_id=sid,
     )
     if res.get("ok"):
+        if rating == "bad" and reason and sid:
+            save_session_correction(sid, reason)
         await asyncio.to_thread(
             neon_save_feedback,
             sid,
             body.get("message_id"),
-            body.get("rating", ""),
-            body.get("prompt_text", ""),
-            body.get("response_text", ""),
+            rating,
+            prompt_val,
+            resp_val,
             reason=reason,
         )
         res["guidance"] = get_session_guidance(sid)
@@ -1185,6 +1206,40 @@ async def view_shared_note(note_id: str):
             status_code=404,
         )
     return HTMLResponse(content=render_note_html(note), status_code=200)
+
+
+@app.post("/v1/share")
+async def share_endpoint(request: Request):
+    """Create a persistent shareable note link (/share/<share_id>) for Gradio Send/Export."""
+    data = await request.json()
+    prompt = data.get("prompt") or data.get("prompt_text") or ""
+    response = data.get("response") or data.get("response_text") or ""
+    sid = create_share(prompt, response, session_id=data.get("session_id", "default"))
+    return {"share_id": sid, "share_url": f"/share/{sid}"}
+
+
+@app.get("/share/{share_id}", response_class=HTMLResponse)
+async def share_page(share_id: str):
+    """Render shared response as a public read-only Somi Notes page (no login required)."""
+    data = get_share(share_id)
+    if not data:
+        return HTMLResponse("<h2>Link nahi mila</h2>", status_code=404)
+    created_esc = html_lib.escape(str(data.get("created_at") or ""))
+    prompt_esc = html_lib.escape(str(data.get("prompt") or ""))
+    resp_esc = html_lib.escape(str(data.get("response") or ""))
+    html_page = f"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Somi Notes</title>
+<style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:740px;margin:40px auto;padding:0 16px;line-height:1.65;color:#141413}}
+.box{{background:#f6f6f4;border:1px solid #e5e4de;padding:16px;border-radius:12px;white-space:pre-wrap;word-break:break-word}}
+button{{padding:8px 14px;border-radius:8px;border:1px solid #d1d5db;background:#fff;cursor:pointer;font-weight:500}}</style>
+</head><body>
+<p style="color:#666">{created_esc} &bull; Somi Notes</p>
+<h3>Prompt</h3><div class="box">{prompt_esc}</div>
+<h3>Response</h3><div class="box" id="resp">{resp_esc}</div>
+<br><button onclick="navigator.clipboard.writeText(document.getElementById('resp').innerText);this.innerText='Copied!'">Copy Response</button>
+<button onclick="window.print()">Print / PDF</button>
+</body></html>"""
+    return HTMLResponse(html_page)
 
 
 @app.get('/v1/feedback')
@@ -4597,11 +4652,17 @@ try:
             return ""
         return await handle_chat(user_message.strip())
 
-    demo = gr.ChatInterface(
-        fn=gradio_chat_fn,
-        title="Somi Multi-Model AI Co-Founder",
-        description="Unified Somi Gateway: Fast-path Greetings & Identity (<1ms), DiskCache (<5ms), In-Flight Promise Dedup & Dynamic GGUF Routing."
-    )
+    _gradio_css_p = Path(__file__).parent / "static" / "chat_icons.css"
+    _gradio_js_p = Path(__file__).parent / "static" / "chat_icons.js"
+    _gradio_css = _gradio_css_p.read_text(encoding="utf-8") if _gradio_css_p.exists() else ""
+    _gradio_head = f"<script>{_gradio_js_p.read_text(encoding='utf-8')}</script>" if _gradio_js_p.exists() else ""
+
+    with gr.Blocks(css=_gradio_css, head=_gradio_head, title="Somi Multi-Model AI Co-Founder") as demo:
+        gr.ChatInterface(
+            fn=gradio_chat_fn,
+            title="Somi Multi-Model AI Co-Founder",
+            description="Unified Somi Gateway: Fast-path Greetings & Identity (<1ms), DiskCache (<5ms), In-Flight Promise Dedup & Dynamic GGUF Routing."
+        )
 
     # Mount Gradio WITHOUT demo.queue() to eliminate double queueing and thread contention
     app = gr.mount_gradio_app(app, demo, path="/gradio")
