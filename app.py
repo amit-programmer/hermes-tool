@@ -4204,13 +4204,17 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
     function rerenderConversation() {
       messagesStream.innerHTML = "";
       let lastUserIdx = -1;
-      conversation.forEach((m, i) => { if (m.role === "user") lastUserIdx = i; });
+      let lastAsstIdx = -1;
+      conversation.forEach((m, i) => {
+        if (m.role === "user") lastUserIdx = i;
+        if (m.role === "assistant") lastAsstIdx = i;
+      });
       conversation.forEach((m, idx) => {
-        appendRenderedBubble(m.role, m.content, m.attachment, idx, idx === lastUserIdx, m);
+        appendRenderedBubble(m.role, m.content, m.attachment, idx, idx === lastUserIdx, m, idx === lastAsstIdx);
       });
     }
 
-    function appendRenderedBubble(role, content, attachment, msgIdx = null, isLastUser = false, msgObj = null) {
+    function appendRenderedBubble(role, content, attachment, msgIdx = null, isLastUser = false, msgObj = null, isLastAsst = false) {
       const row = document.createElement("div");
       row.className = `msg-row ${role}`;
       if (msgIdx !== null) row.setAttribute("data-msg-idx", String(msgIdx));
@@ -4312,7 +4316,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
           if (msgObj && msgObj.rating === "bad") bBtn.classList.add("active-bad");
           acts.appendChild(bBtn);
 
-          if (pTxt && !isGenerating) {
+          if (isLastAsst && pTxt && !isGenerating) {
             acts.appendChild(mkPgBtn("Reset", PG_ICONS.reset, async (e) => {
               e.currentTarget.classList.add("is-loading");
               await pgSendFeedback(pTxt, content, "bad", true, "Reset requested");

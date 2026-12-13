@@ -89,11 +89,17 @@
 
     const userMsgs = messages.filter(isUserMsg);
     const lastUserEl = userMsgs.length ? userMsgs[userMsgs.length - 1] : null;
+    const botMsgs = messages.filter(m => !isUserMsg(m));
+    const lastBotEl = botMsgs.length ? botMsgs[botMsgs.length - 1] : null;
 
     messages.forEach(m => {
       const existingEdit = m.querySelector(".somi-edit-btn");
       if (existingEdit && m !== lastUserEl) {
         existingEdit.remove();
+      }
+      const existingReset = m.querySelector(".somi-reset-btn");
+      if (existingReset && m !== lastBotEl) {
+        existingReset.remove();
       }
     });
 
@@ -103,6 +109,7 @@
 
       const isUser = isUserMsg(msg);
       const isLastUser = isUser && msg === lastUserEl;
+      const isLastBot = !isUser && msg === lastBotEl;
 
       const wrap = document.createElement("div");
       wrap.className = "msg-actions";
@@ -240,19 +247,21 @@
         };
         wrap.appendChild(badBtn);
 
-        const resetBtn = makeIconBtn(SVG_ICONS.reset, "Reset / Regenerate response");
-        resetBtn.onclick = async () => {
-          resetBtn.classList.add("is-loading");
-          const pTxt = findPrecedingPrompt(collectMessages(), idx);
-          const fresh = await regenerateReply(pTxt, "");
-          resetBtn.classList.remove("is-loading");
-          if (fresh) {
-            msg.innerText = fresh;
-          }
-          delete msg.dataset.hasActions;
-          refreshActions();
-        };
-        wrap.appendChild(resetBtn);
+        if (isLastBot) {
+          const resetBtn = makeIconBtn(SVG_ICONS.reset, "Reset / Regenerate response", "somi-reset-btn");
+          resetBtn.onclick = async () => {
+            resetBtn.classList.add("is-loading");
+            const pTxt = findPrecedingPrompt(collectMessages(), idx);
+            const fresh = await regenerateReply(pTxt, "");
+            resetBtn.classList.remove("is-loading");
+            if (fresh) {
+              msg.innerText = fresh;
+            }
+            delete msg.dataset.hasActions;
+            refreshActions();
+          };
+          wrap.appendChild(resetBtn);
+        }
 
         const shareBtn = makeIconBtn(SVG_ICONS.export, "Send & Export note link");
         shareBtn.onclick = async () => {

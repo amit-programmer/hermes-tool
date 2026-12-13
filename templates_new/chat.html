@@ -408,8 +408,10 @@
     function renderMessages() {
       feed.innerHTML = "";
       let lastUserIdx = -1;
+      let lastAsstIdx = -1;
       messages.forEach((m, i) => {
         if (m.role === "user") lastUserIdx = i;
+        if (m.role === "assistant") lastAsstIdx = i;
       });
 
       messages.forEach((item, idx) => {
@@ -533,7 +535,7 @@
 
           acts.append(cp, good, bad);
 
-          if (item.promptRef && !busy) {
+          if (idx === lastAsstIdx && item.promptRef && !busy) {
             const rt = makeBtn("Reset / Retry", async (e) => {
               e.currentTarget.classList.add("is-loading");
               await sendFeedback(item, "bad", true, "Reset requested");
