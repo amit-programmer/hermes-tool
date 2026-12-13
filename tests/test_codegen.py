@@ -687,7 +687,11 @@ def test_notes_and_feedback_learning():
             assert "gradio" not in Path("requirements.txt").read_text(encoding="utf-8").lower()
             js_icons = Path("static/chat_icons.js").read_text(encoding="utf-8")
             css_icons = Path("static/chat_icons.css").read_text(encoding="utf-8")
+            chat_v2_html = Path("templates_new/chat.html").read_text(encoding="utf-8")
+            app_py_txt = Path("app.py").read_text(encoding="utf-8")
             assert ".message:hover .msg-actions" in css_icons and "opacity: 0;" in css_icons
+            assert ".msg-wrap:hover .actions" in chat_v2_html and ".act-btn.icon-only" in chat_v2_html
+            assert ".msg-row:hover .msg-actions" in app_py_txt and ".msg-act-btn.icon-only" in app_py_txt
             assert "SVG_ICONS" in js_icons and "aria-label" in js_icons and 'copyBtn.innerText = "Copy"' not in js_icons
     finally:
         fb_store._FILE = orig_fb

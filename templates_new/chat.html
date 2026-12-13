@@ -119,6 +119,15 @@
       gap: 6px;
       margin-top: 6px;
       flex-wrap: wrap;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.15s ease;
+    }
+    .msg-wrap:hover .actions,
+    .msg-wrap:focus-within .actions,
+    .msg-wrap.show-actions .actions {
+      opacity: 1;
+      pointer-events: auto;
     }
     .act-btn {
       border: 1px solid var(--line);
@@ -131,6 +140,21 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
+    }
+    .act-btn.icon-only {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 50%;
+      justify-content: center;
+      font-size: 0;
+    }
+    .act-btn.is-loading svg {
+      animation: chatSpin 0.8s linear infinite;
+    }
+    @keyframes chatSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
     }
     .act-btn:hover { color: var(--ink); border-color: #C7C4BA; }
     .act-btn.active-good { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
@@ -331,6 +355,7 @@
 
     const ICONS = {
       copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+      check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>',
       edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
       good: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3 3 0 0 1 3 3.88Z"/></svg>',
       bad: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3 3 0 0 1-3-3.88Z"/></svg>',
@@ -466,24 +491,36 @@
         acts.className = "actions";
 
         if (item.role === "user") {
-          const cp = makeBtn("Copy", () => copyText(item.content), ICONS.copy);
+          const cp = makeBtn("Copy", (e) => {
+            copyText(item.content);
+            const btn = e.currentTarget;
+            btn.innerHTML = ICONS.check;
+            btn.classList.add("active-good");
+            setTimeout(() => { btn.innerHTML = ICONS.copy; btn.classList.remove("active-good"); }, 1400);
+          }, ICONS.copy, true);
           acts.appendChild(cp);
           if (idx === lastUserIdx && !busy) {
             const ed = makeBtn("Edit", () => {
               item.editing = !item.editing;
               renderMessages();
-            }, ICONS.edit);
+            }, ICONS.edit, true);
             acts.appendChild(ed);
           }
         } else {
-          const cp = makeBtn("Copy", () => copyText(item.content), ICONS.copy);
+          const cp = makeBtn("Copy", (e) => {
+            copyText(item.content);
+            const btn = e.currentTarget;
+            btn.innerHTML = ICONS.check;
+            btn.classList.add("active-good");
+            setTimeout(() => { btn.innerHTML = ICONS.copy; btn.classList.remove("active-good"); }, 1400);
+          }, ICONS.copy, true);
           const good = makeBtn("Good", async () => {
             item.rating = "good";
             item.askingReason = false;
             await sendFeedback(item, "good", false, "");
             renderMessages();
             showToast("Good saved — same style rakhenge!");
-          }, ICONS.good);
+          }, ICONS.good, true);
           if (item.rating === "good") good.classList.add("active-good");
 
           const bad = makeBtn("Bad", async () => {
@@ -491,24 +528,28 @@
             item.askingReason = !item.askingReason;
             await sendFeedback(item, "bad", false, "");
             renderMessages();
-          }, ICONS.bad);
+          }, ICONS.bad, true);
           if (item.rating === "bad") bad.classList.add("active-bad");
 
           acts.append(cp, good, bad);
 
           if (item.promptRef && !busy) {
-            const rt = makeBtn("Reset / Retry", async () => {
+            const rt = makeBtn("Reset / Retry", async (e) => {
+              e.currentTarget.classList.add("is-loading");
               await sendFeedback(item, "bad", true, "Reset requested");
               await runPrompt(item.promptRef, true, idx);
-            }, ICONS.reset);
+            }, ICONS.reset, true);
             rt.classList.add("retry-btn");
             acts.appendChild(rt);
           }
 
-          const exp = makeBtn("Send & Export", () => exportAsNote(item), ICONS.export);
+          const exp = makeBtn("Send & Export", () => exportAsNote(item), ICONS.export, true);
           acts.appendChild(exp);
         }
 
+        if (item.editing || item.askingReason) {
+          wrap.classList.add("show-actions");
+        }
         wrap.appendChild(acts);
 
         if (item.role === "assistant" && item.askingReason) {
@@ -571,11 +612,15 @@
       feed.scrollTop = feed.scrollHeight;
     }
 
-    function makeBtn(label, onClick, iconSvg = "") {
+    function makeBtn(label, onClick, iconSvg = "", iconOnly = false) {
       const b = document.createElement("button");
       b.type = "button";
-      b.className = "act-btn";
-      if (iconSvg) {
+      b.className = iconOnly ? "act-btn icon-only" : "act-btn";
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      if (iconOnly && iconSvg) {
+        b.innerHTML = iconSvg;
+      } else if (iconSvg) {
         b.innerHTML = iconSvg + "<span></span>";
         b.querySelector("span").textContent = label;
       } else {

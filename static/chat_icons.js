@@ -1,7 +1,10 @@
-// Gradio ChatInterface hover-only, icon-only actions:
+// Gradio ChatInterface hover-only, icon-only actions (zero visible text labels):
 // Prompts (on hover): Copy (all), Edit (last prompt)
 // Responses (on hover): Copy, Good, Bad (+reason -> fix), Reset, Send / Export (/share/<id>)
 (function () {
+  if (window.__somiGradioIconsInit) return;
+  window.__somiGradioIconsInit = true;
+
   const SVG_ICONS = {
     copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
     check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
@@ -22,7 +25,7 @@
   }
 
   function isUserMsg(el) {
-    return el.classList.contains("user") || Boolean(el.closest(".user"));
+    return el.classList.contains("user") || Boolean(el.closest(".user, .user-row, [data-testid='user']"));
   }
 
   function getText(el) {
@@ -56,7 +59,7 @@
     btn.innerHTML = svgHtml;
     btn.title = titleText;
     btn.setAttribute("aria-label", titleText);
-    if (extraClass) btn.className = extraClass;
+    btn.className = extraClass ? ("somi-icon-btn " + extraClass) : "somi-icon-btn";
     return btn;
   }
 
@@ -76,14 +79,17 @@
     return data.choices?.[0]?.message?.content || "";
   }
 
+  function collectMessages() {
+    return [...document.querySelectorAll(".message")].filter(el => !el.parentElement?.closest(".message"));
+  }
+
   function refreshActions() {
-    const messages = [...document.querySelectorAll(".message")];
+    const messages = collectMessages();
     if (!messages.length) return;
 
     const userMsgs = messages.filter(isUserMsg);
     const lastUserEl = userMsgs.length ? userMsgs[userMsgs.length - 1] : null;
 
-    // Ensure Edit icon appears only on the latest user bubble
     messages.forEach(m => {
       const existingEdit = m.querySelector(".somi-edit-btn");
       if (existingEdit && m !== lastUserEl) {
@@ -101,7 +107,6 @@
       const wrap = document.createElement("div");
       wrap.className = "msg-actions";
 
-      // 1. COPY icon (every prompt and every response, no visible text)
       const copyBtn = makeIconBtn(SVG_ICONS.copy, "Copy");
       copyBtn.onclick = async () => {
         try {
@@ -117,7 +122,6 @@
       wrap.appendChild(copyBtn);
 
       if (isUser) {
-        // 2. EDIT icon (last prompt only, no visible text)
         if (isLastUser) {
           const editBtn = makeIconBtn(SVG_ICONS.edit, "Edit prompt", "somi-edit-btn");
           editBtn.onclick = () => {
@@ -147,7 +151,7 @@
               if (!newPrompt) return;
               saveBtn.disabled = true;
               saveBtn.innerText = "Updating...";
-              const targetBot = findFollowingBot([...document.querySelectorAll(".message")], idx);
+              const targetBot = findFollowingBot(collectMessages(), idx);
               const newResp = await regenerateReply(newPrompt, "");
               msg.classList.remove("show-actions");
               msg.innerText = newPrompt;
@@ -169,10 +173,9 @@
           wrap.appendChild(editBtn);
         }
       } else {
-        // Response icons only: Good, Bad, Reset, Send / Export
         const goodBtn = makeIconBtn(SVG_ICONS.good, "Good response");
         goodBtn.onclick = async () => {
-          const pTxt = findPrecedingPrompt([...document.querySelectorAll(".message")], idx);
+          const pTxt = findPrecedingPrompt(collectMessages(), idx);
           await fetch("/v1/feedback", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -211,8 +214,7 @@
             const sel = box.querySelector("select").value;
             const extra = box.querySelector("input").value.trim();
             const reason = extra ? (sel + " | " + extra) : sel;
-            const allNow = [...document.querySelectorAll(".message")];
-            const pTxt = findPrecedingPrompt(allNow, idx);
+            const pTxt = findPrecedingPrompt(collectMessages(), idx);
             await fetch("/v1/feedback", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -241,8 +243,7 @@
         const resetBtn = makeIconBtn(SVG_ICONS.reset, "Reset / Regenerate response");
         resetBtn.onclick = async () => {
           resetBtn.classList.add("is-loading");
-          const allNow = [...document.querySelectorAll(".message")];
-          const pTxt = findPrecedingPrompt(allNow, idx);
+          const pTxt = findPrecedingPrompt(collectMessages(), idx);
           const fresh = await regenerateReply(pTxt, "");
           resetBtn.classList.remove("is-loading");
           if (fresh) {
@@ -255,8 +256,7 @@
 
         const shareBtn = makeIconBtn(SVG_ICONS.export, "Send & Export note link");
         shareBtn.onclick = async () => {
-          const allNow = [...document.querySelectorAll(".message")];
-          const pTxt = findPrecedingPrompt(allNow, idx);
+          const pTxt = findPrecedingPrompt(collectMessages(), idx);
           const res = await fetch("/v1/share", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -295,6 +295,7 @@
   const obs = new MutationObserver(() => refreshActions());
   if (document.body) {
     obs.observe(document.body, { childList: true, subtree: true });
+    refreshActions();
   } else {
     window.addEventListener("DOMContentLoaded", () => {
       obs.observe(document.body, { childList: true, subtree: true });

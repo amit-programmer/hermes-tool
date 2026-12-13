@@ -18,40 +18,52 @@
   opacity: 1;
   pointer-events: auto;
 }
-.msg-actions button {
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border-radius: 50%;
-  border: 1px solid #d1d5db;
-  background: #ffffff;
-  color: #374151;
+.gradio-container .msg-actions button,
+.msg-actions button.somi-icon-btn {
+  width: 28px !important;
+  min-width: 28px !important;
+  max-width: 28px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 !important;
+  font-size: 0 !important;
+  line-height: 0 !important;
+  border-radius: 50% !important;
+  border: 1px solid #d1d5db !important;
+  background: #ffffff !important;
+  color: #374151 !important;
   cursor: pointer;
-  display: inline-flex;
+  display: inline-flex !important;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto !important;
+  box-shadow: none !important;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
 .msg-actions button svg {
   width: 14px;
   height: 14px;
   pointer-events: none;
+  display: block;
 }
-.msg-actions button:hover {
-  border-color: #111827;
-  color: #111827;
+.gradio-container .msg-actions button:hover,
+.msg-actions button.somi-icon-btn:hover {
+  border-color: #111827 !important;
+  color: #111827 !important;
   transform: translateY(-1px);
 }
-.msg-actions button.active,
+.gradio-container .msg-actions button.active,
+.gradio-container .msg-actions button.active-good,
 .msg-actions button.active-good {
-  background: #e9f4ee;
-  color: #0f7a4d;
-  border-color: #0f7a4d;
+  background: #e9f4ee !important;
+  color: #0f7a4d !important;
+  border-color: #0f7a4d !important;
 }
+.gradio-container .msg-actions button.active-bad,
 .msg-actions button.active-bad {
-  background: #fef2f2;
-  color: #b91c1c;
-  border-color: #ef4444;
+  background: #fef2f2 !important;
+  color: #b91c1c !important;
+  border-color: #ef4444 !important;
 }
 .msg-actions button.is-loading svg {
   animation: somiSpin 0.8s linear infinite;

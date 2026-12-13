@@ -2956,6 +2956,15 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       gap: 6px;
       flex-wrap: wrap;
       align-items: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.15s ease;
+    }
+    .msg-row:hover .msg-actions,
+    .msg-row:focus-within .msg-actions,
+    .msg-row.show-actions .msg-actions {
+      opacity: 1;
+      pointer-events: auto;
     }
     .msg-act-btn {
       display: inline-flex;
@@ -2970,6 +2979,21 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       font-weight: 500;
       cursor: pointer;
       transition: all 0.15s;
+    }
+    .msg-act-btn.icon-only {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 50%;
+      justify-content: center;
+      font-size: 0;
+    }
+    .msg-act-btn.is-loading svg {
+      animation: pgSpin 0.8s linear infinite;
+    }
+    @keyframes pgSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
     }
     .msg-act-btn:hover {
       border-color: #3b82f6;
@@ -3987,6 +4011,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
 
     const PG_ICONS = {
       copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+      check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>',
       edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
       good: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3 3 0 0 1 3 3.88Z"/></svg>',
       bad: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3 3 0 0 1-3-3.88Z"/></svg>',
@@ -3994,12 +4019,20 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       export: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/></svg>'
     };
 
-    function mkPgBtn(label, iconHtml, onClick) {
+    function mkPgBtn(label, iconHtml, onClick, iconOnly = false) {
       const b = document.createElement("button");
       b.type = "button";
-      b.className = "msg-act-btn";
-      b.innerHTML = iconHtml + "<span></span>";
-      b.querySelector("span").textContent = label;
+      b.className = iconOnly ? "msg-act-btn icon-only" : "msg-act-btn";
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      if (iconOnly && iconHtml) {
+        b.innerHTML = iconHtml;
+      } else if (iconHtml) {
+        b.innerHTML = iconHtml + "<span></span>";
+        b.querySelector("span").textContent = label;
+      } else {
+        b.textContent = label;
+      }
       b.onclick = onClick;
       return b;
     }
@@ -4008,9 +4041,16 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       try {
         await navigator.clipboard.writeText(txt || "");
         if (btnEl) {
-          const sp = btnEl.querySelector("span");
-          const prev = sp ? sp.textContent : "";
-          if (sp) { sp.textContent = "Copied!"; setTimeout(() => { sp.textContent = prev; }, 1400); }
+          if (btnEl.classList.contains("icon-only")) {
+            const prevSvg = btnEl.innerHTML;
+            btnEl.innerHTML = PG_ICONS.check;
+            btnEl.classList.add("active-good");
+            setTimeout(() => { btnEl.innerHTML = prevSvg; btnEl.classList.remove("active-good"); }, 1400);
+          } else {
+            const sp = btnEl.querySelector("span");
+            const prev = sp ? sp.textContent : "";
+            if (sp) { sp.textContent = "Copied!"; setTimeout(() => { sp.textContent = prev; }, 1400); }
+          }
         }
       } catch {}
     }
@@ -4242,23 +4282,23 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
         const acts = document.createElement("div");
         acts.className = "msg-actions";
         if (role === "user") {
-          acts.appendChild(mkPgBtn("Copy", PG_ICONS.copy, (e) => pgCopy(content, e.currentTarget)));
+          acts.appendChild(mkPgBtn("Copy", PG_ICONS.copy, (e) => pgCopy(content, e.currentTarget), true));
           if (isLastUser && !isGenerating) {
             acts.appendChild(mkPgBtn("Edit", PG_ICONS.edit, () => {
               conversation[msgIdx].editing = true;
               rerenderConversation();
-            }));
+            }, true));
           }
         } else {
           const pTxt = getPromptForAsst(msgIdx);
-          acts.appendChild(mkPgBtn("Copy", PG_ICONS.copy, (e) => pgCopy(content, e.currentTarget)));
+          acts.appendChild(mkPgBtn("Copy", PG_ICONS.copy, (e) => pgCopy(content, e.currentTarget), true));
           const gBtn = mkPgBtn("Good", PG_ICONS.good, async () => {
             conversation[msgIdx].rating = "good";
             conversation[msgIdx].askingReason = false;
             await pgSendFeedback(pTxt, content, "good", false, "");
             persistCurrentSession();
             rerenderConversation();
-          });
+          }, true);
           if (msgObj && msgObj.rating === "good") gBtn.classList.add("active-good");
           acts.appendChild(gBtn);
 
@@ -4268,17 +4308,21 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
             await pgSendFeedback(pTxt, content, "bad", false, "");
             persistCurrentSession();
             rerenderConversation();
-          });
+          }, true);
           if (msgObj && msgObj.rating === "bad") bBtn.classList.add("active-bad");
           acts.appendChild(bBtn);
 
           if (pTxt && !isGenerating) {
-            acts.appendChild(mkPgBtn("Reset", PG_ICONS.reset, async () => {
+            acts.appendChild(mkPgBtn("Reset", PG_ICONS.reset, async (e) => {
+              e.currentTarget.classList.add("is-loading");
               await pgSendFeedback(pTxt, content, "bad", true, "Reset requested");
               await streamAssistantAt(msgIdx, pTxt, true, "", "");
-            }));
+            }, true));
           }
-          acts.appendChild(mkPgBtn("Send & Export", PG_ICONS.export, (e) => pgExportNote(msgIdx, e.currentTarget)));
+          acts.appendChild(mkPgBtn("Send & Export", PG_ICONS.export, (e) => pgExportNote(msgIdx, e.currentTarget), true));
+        }
+        if (msgObj && (msgObj.editing || msgObj.askingReason)) {
+          row.classList.add("show-actions");
         }
         row.appendChild(acts);
       }
@@ -4655,9 +4699,11 @@ try:
     _gradio_css_p = Path(__file__).parent / "static" / "chat_icons.css"
     _gradio_js_p = Path(__file__).parent / "static" / "chat_icons.js"
     _gradio_css = _gradio_css_p.read_text(encoding="utf-8") if _gradio_css_p.exists() else ""
-    _gradio_head = f"<script>{_gradio_js_p.read_text(encoding='utf-8')}</script>" if _gradio_js_p.exists() else ""
+    _gradio_js_raw = _gradio_js_p.read_text(encoding="utf-8") if _gradio_js_p.exists() else ""
+    _gradio_head = f"<script>{_gradio_js_raw}</script>" if _gradio_js_raw else ""
+    _gradio_js_fn = f"() => {{\n{_gradio_js_raw}\n}}" if _gradio_js_raw else None
 
-    with gr.Blocks(css=_gradio_css, head=_gradio_head, title="Somi Multi-Model AI Co-Founder") as demo:
+    with gr.Blocks(css=_gradio_css, head=_gradio_head, js=_gradio_js_fn, title="Somi Multi-Model AI Co-Founder") as demo:
         gr.ChatInterface(
             fn=gradio_chat_fn,
             title="Somi Multi-Model AI Co-Founder",
