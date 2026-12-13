@@ -1,7 +1,17 @@
-// Gradio ChatInterface per-bubble actions:
-// Prompts: Copy (all) + Edit (last prompt)
-// Responses: Copy, Good, Bad + Reason -> Fix Response, Reset, Send / Export (/share/<id>)
+// Gradio ChatInterface hover-only, icon-only actions:
+// Prompts (on hover): Copy (all), Edit (last prompt)
+// Responses (on hover): Copy, Good, Bad (+reason -> fix), Reset, Send / Export (/share/<id>)
 (function () {
+  const SVG_ICONS = {
+    copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+    edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+    good: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3 3 0 0 1 3 3.88Z"/></svg>',
+    bad: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3 3 0 0 1-3-3.88Z"/></svg>',
+    reset: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+    export: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/></svg>'
+  };
+
   function getSessionId() {
     let s = localStorage.getItem("somi_session");
     if (!s) {
@@ -40,6 +50,16 @@
     return null;
   }
 
+  function makeIconBtn(svgHtml, titleText, extraClass) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.innerHTML = svgHtml;
+    btn.title = titleText;
+    btn.setAttribute("aria-label", titleText);
+    if (extraClass) btn.className = extraClass;
+    return btn;
+  }
+
   async function regenerateReply(promptText, reasonText) {
     const res = await fetch("/v1/chat/completions", {
       method: "POST",
@@ -63,7 +83,7 @@
     const userMsgs = messages.filter(isUserMsg);
     const lastUserEl = userMsgs.length ? userMsgs[userMsgs.length - 1] : null;
 
-    // Ensure Edit button appears only on the latest user bubble
+    // Ensure Edit icon appears only on the latest user bubble
     messages.forEach(m => {
       const existingEdit = m.querySelector(".somi-edit-btn");
       if (existingEdit && m !== lastUserEl) {
@@ -81,28 +101,28 @@
       const wrap = document.createElement("div");
       wrap.className = "msg-actions";
 
-      // 1. COPY (every prompt and every response)
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.innerText = "Copy";
+      // 1. COPY icon (every prompt and every response, no visible text)
+      const copyBtn = makeIconBtn(SVG_ICONS.copy, "Copy");
       copyBtn.onclick = async () => {
         try {
           await navigator.clipboard.writeText(getText(msg));
-          copyBtn.innerText = "Copied!";
-          setTimeout(() => { copyBtn.innerText = "Copy"; }, 1500);
+          copyBtn.innerHTML = SVG_ICONS.check;
+          copyBtn.classList.add("active-good");
+          setTimeout(() => {
+            copyBtn.innerHTML = SVG_ICONS.copy;
+            copyBtn.classList.remove("active-good");
+          }, 1400);
         } catch {}
       };
       wrap.appendChild(copyBtn);
 
       if (isUser) {
-        // 2. EDIT (last prompt only)
+        // 2. EDIT icon (last prompt only, no visible text)
         if (isLastUser) {
-          const editBtn = document.createElement("button");
-          editBtn.type = "button";
-          editBtn.className = "somi-edit-btn";
-          editBtn.innerText = "Edit";
+          const editBtn = makeIconBtn(SVG_ICONS.edit, "Edit prompt", "somi-edit-btn");
           editBtn.onclick = () => {
             if (msg.querySelector(".edit-inline-wrap")) return;
+            msg.classList.add("show-actions");
             const oldText = getText(msg);
             const editor = document.createElement("div");
             editor.className = "edit-inline-wrap";
@@ -118,6 +138,7 @@
             cancelBtn.innerText = "Cancel";
 
             cancelBtn.onclick = () => {
+              msg.classList.remove("show-actions");
               editor.remove();
             };
 
@@ -125,9 +146,10 @@
               const newPrompt = ta.value.trim();
               if (!newPrompt) return;
               saveBtn.disabled = true;
-              saveBtn.innerText = "Regenerating...";
+              saveBtn.innerText = "Updating...";
               const targetBot = findFollowingBot([...document.querySelectorAll(".message")], idx);
               const newResp = await regenerateReply(newPrompt, "");
+              msg.classList.remove("show-actions");
               msg.innerText = newPrompt;
               delete msg.dataset.hasActions;
               if (targetBot && newResp) {
@@ -147,10 +169,8 @@
           wrap.appendChild(editBtn);
         }
       } else {
-        // Response actions: Good, Bad (+reason + fix), Reset, Send / Export
-        const goodBtn = document.createElement("button");
-        goodBtn.type = "button";
-        goodBtn.innerText = "Good";
+        // Response icons only: Good, Bad, Reset, Send / Export
+        const goodBtn = makeIconBtn(SVG_ICONS.good, "Good response");
         goodBtn.onclick = async () => {
           const pTxt = findPrecedingPrompt([...document.querySelectorAll(".message")], idx);
           await fetch("/v1/feedback", {
@@ -163,16 +183,17 @@
               session_id: getSessionId()
             })
           });
-          goodBtn.innerText = "Thanks!";
-          goodBtn.classList.add("active");
+          goodBtn.classList.add("active-good");
+          badBtn.classList.remove("active-bad");
         };
         wrap.appendChild(goodBtn);
 
-        const badBtn = document.createElement("button");
-        badBtn.type = "button";
-        badBtn.innerText = "Bad";
+        const badBtn = makeIconBtn(SVG_ICONS.bad, "Bad response");
         badBtn.onclick = () => {
           if (msg.querySelector(".bad-box")) return;
+          msg.classList.add("show-actions");
+          badBtn.classList.add("active-bad");
+          goodBtn.classList.remove("active-good");
           const box = document.createElement("div");
           box.className = "bad-box";
           box.innerHTML =
@@ -206,6 +227,7 @@
             });
             box.innerHTML = "<small>Feedback mil gaya, sahi karke dobara bana raha hoon...</small>";
             const fixed = await regenerateReply(pTxt, reason);
+            msg.classList.remove("show-actions");
             if (fixed) {
               msg.innerText = fixed;
             }
@@ -216,14 +238,13 @@
         };
         wrap.appendChild(badBtn);
 
-        const resetBtn = document.createElement("button");
-        resetBtn.type = "button";
-        resetBtn.innerText = "Reset";
+        const resetBtn = makeIconBtn(SVG_ICONS.reset, "Reset / Regenerate response");
         resetBtn.onclick = async () => {
-          resetBtn.innerText = "Generating...";
+          resetBtn.classList.add("is-loading");
           const allNow = [...document.querySelectorAll(".message")];
           const pTxt = findPrecedingPrompt(allNow, idx);
           const fresh = await regenerateReply(pTxt, "");
+          resetBtn.classList.remove("is-loading");
           if (fresh) {
             msg.innerText = fresh;
           }
@@ -232,9 +253,7 @@
         };
         wrap.appendChild(resetBtn);
 
-        const shareBtn = document.createElement("button");
-        shareBtn.type = "button";
-        shareBtn.innerText = "Send / Export";
+        const shareBtn = makeIconBtn(SVG_ICONS.export, "Send & Export note link");
         shareBtn.onclick = async () => {
           const allNow = [...document.querySelectorAll(".message")];
           const pTxt = findPrecedingPrompt(allNow, idx);
@@ -251,16 +270,20 @@
           if (data.share_url) {
             const link = window.location.origin + data.share_url;
             try { await navigator.clipboard.writeText(link); } catch {}
-            shareBtn.innerText = "Link Copied!";
+            shareBtn.innerHTML = SVG_ICONS.check;
+            shareBtn.classList.add("active-good");
             let pill = msg.querySelector(".share-note-pill");
             if (!pill) {
               pill = document.createElement("div");
               pill.className = "share-note-pill";
               msg.appendChild(pill);
             }
-            pill.innerHTML = 'Note Link: <a href="' + data.share_url + '" target="_blank" rel="noopener">' + link + "</a>";
+            pill.innerHTML = '<a href="' + data.share_url + '" target="_blank" rel="noopener">Open Note ↗</a>';
             window.open(link, "_blank");
-            setTimeout(() => { shareBtn.innerText = "Send / Export"; }, 2000);
+            setTimeout(() => {
+              shareBtn.innerHTML = SVG_ICONS.export;
+              shareBtn.classList.remove("active-good");
+            }, 1800);
           }
         };
         wrap.appendChild(shareBtn);
