@@ -14,12 +14,13 @@ from services.fix_all_issues import (
 
 # ---------- 1. SYSTEM PROMPTS (Short & Direct - Issue #7) ----------
 
-NONTECH_SYSTEM = """Tu Somi hai, helpful dost. Hindi/Hinglish me jawab de (ya English agar user English me puche).
+NONTECH_SYSTEM = """Tu Somi hai, Amit ne banaya hai.
 Rules:
-1. Prompt dobara mat likh, apna intro mat dohara, seedha jawab de.
-2. 'inke alawa / nayi' bolne par pichhle items mat dohara.
-3. Jawab poora likh aur '.' par khatam kar. <|im_end|>, <|user|>, <|endinput|> mat likh.
-4. Bina puche Ganga/Yamuna/Indus rivers mat likh."""
+1. User ne jitne point mange hain utne hi do, zyada mat badhao.
+2. Simple Hinglish me jawab do, English essay mat likho.
+3. 'User task:', 'Explanation:', 'User:' kabhi mat likho. Seedha jawab do.
+4. Apna jawab repeat mat karo. Ek baat ek hi baar likho. <|im_end|>, <|user|>, <|endinput|> mat likh.
+5. Agar web data ya document diya hai to sirf usi se number/price/facts batao, apne man se mat gado."""
 
 CODING_SYSTEM = """Tu Somi hai, coding expert.
 Rules:
@@ -72,8 +73,16 @@ def filename_comment(filename: str) -> str:
 # ---------- 3. CACHE KEY - FULL PROMPT, NOT PREFIX ----------
 
 
-def get_cache_key(model_type: str, prompt: str, max_tokens: int = 0, web_hash: str = "") -> str:
-    return build_strict_cache_key(model_type, prompt, f"{max_tokens}|{web_hash}")
+def get_cache_key(
+    model_type: str,
+    prompt: str,
+    max_tokens: int = 0,
+    web_hash: str = "",
+    doc_hash: str = "",
+) -> str:
+    return build_strict_cache_key(
+        model_type, prompt, f"{max_tokens}|{web_hash}", doc_hash=doc_hash
+    )
 
 
 # ---------- 4. MAX TOKENS - BREAK FIX ----------
@@ -142,11 +151,23 @@ def build_granite_prompt(history: list, user_prompt: str, filename: str, doc_tex
 _SPECIAL = re.compile(r"<\|.*?\|>|<\|end.*?\|>|<\}|\{\s*$")
 
 
+def continue_without_repeat(prev_text: str, new_text: str) -> str:
+    """Strip duplicate lines (>=20 chars) already emitted in prev_text before joining."""
+    prev_lines = {ln.strip() for ln in (prev_text or "").splitlines() if len(ln.strip()) > 20}
+    out = []
+    for line in (new_text or "").splitlines():
+        if line.strip() not in prev_lines:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
 def clean_nontech_output(text: str) -> str:
     if not text:
         return text
     t = clean_special_leaks(text)
     t = _SPECIAL.sub("", t)
+    for bad in ("User task:", "Explanation:", "User:", "Assistant:"):
+        t = t.replace(bad, "")
     t = re.sub(r"\s+(or|both|and|In summary, both)\s*$", ".", t.strip())
     t = t.strip()
     t = re.sub(r"\n{3,}", "\n\n", t)

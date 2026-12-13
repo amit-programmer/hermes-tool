@@ -9,6 +9,7 @@ import asyncio
 import gc
 import logging
 import os
+import threading
 from typing import AsyncGenerator, Generator, List, Optional
 
 from services.code_validator import (
@@ -29,6 +30,7 @@ from services.fix_all_v2 import (
     build_qwen_prompt,
     clean_coding_output,
     clean_nontech_output,
+    continue_without_repeat,
     detect_filename,
     is_truncated_v2,
     resolve_max_tokens_v2,
@@ -41,6 +43,17 @@ from services.fix_cutoff_speed_quality import (
     build_prompt_v5,
     get_generation_params,
 )
+from services.prompt_v3 import (
+    CODING_STOPS as CODING_STOPS_V3,
+    build_granite_prompt_v3,
+    detect_language as detect_lang_v3,
+    expected_filename as expected_fn_v3,
+    is_bad_coding_output,
+)
+from services.universal_code_templates import get_template
+
+NONTECH_MAX_TOKENS = 900
+CODING_MAX_TOKENS = 1200
 
 logger = logging.getLogger("somi.dual")
 
@@ -107,6 +120,7 @@ def _v2_sampling_and_stops(
     max_tokens: int,
     stops_override: Optional[List[str]] = None,
     temp_override: Optional[float] = None,
+    repeat_penalty_override: Optional[float] = None,
 ) -> dict:
     """Return model-specific temperature, repeat_penalty, max_tokens, and separate stop list."""
     want_norm = "coding" if want == "coding" else "nontech"
@@ -116,14 +130,14 @@ def _v2_sampling_and_stops(
             "max_tokens": max(int(max_tokens or 0), base["max_tokens"]),
             "temperature": 0.4 if temp_override is None else temp_override,
             "top_p": 0.9,
-            "repeat_penalty": 1.15,
+            "repeat_penalty": 1.15 if repeat_penalty_override is None else repeat_penalty_override,
             "stop": list(stops_override or NONTECH_STOPS),
         }
     return {
         "max_tokens": max(int(max_tokens or 0), base["max_tokens"]),
         "temperature": 0.1 if temp_override is None else temp_override,
         "top_p": 0.9,
-        "repeat_penalty": 1.15,
+        "repeat_penalty": 1.15 if repeat_penalty_override is None else repeat_penalty_override,
         "stop": list(stops_override or CODING_STOPS),
     }
 
@@ -135,10 +149,15 @@ def _run_raw_completion(
     max_tokens: int = MAX_TOKENS_CODING,
     stops_override: Optional[List[str]] = None,
     temp_override: Optional[float] = None,
+    repeat_penalty_override: Optional[float] = None,
 ) -> str:
     """Execute one synchronous completion call with model-specific stops & V2 sampling params."""
     cfg = _v2_sampling_and_stops(
-        want, max_tokens, stops_override=stops_override, temp_override=temp_override
+        want,
+        max_tokens,
+        stops_override=stops_override,
+        temp_override=temp_override,
+        repeat_penalty_override=repeat_penalty_override,
     )
     out = llm(
         full_prompt,
@@ -158,10 +177,15 @@ def _stream_raw_completion(
     max_tokens: int = MAX_TOKENS_CODING,
     stops_override: Optional[List[str]] = None,
     temp_override: Optional[float] = None,
+    repeat_penalty_override: Optional[float] = None,
 ) -> Generator[str, None, None]:
     """Yield streamed tokens for one prompt with model-specific stops & V2 sampling params."""
     cfg = _v2_sampling_and_stops(
-        want, max_tokens, stops_override=stops_override, temp_override=temp_override
+        want,
+        max_tokens,
+        stops_override=stops_override,
+        temp_override=temp_override,
+        repeat_penalty_override=repeat_penalty_override,
     )
     stream = llm(
         full_prompt,
@@ -217,6 +241,8 @@ class DualModelManagerSafe:
         self.current = None
         self.current_type: Optional[str] = None
         self._gen_lock: Optional[asyncio.Lock] = None
+        self._thread_lock = threading.RLock()
+        self._swapping: bool = False
         self._active_ops: int = 0
 
     @property
@@ -234,7 +260,7 @@ class DualModelManagerSafe:
     @property
     def is_busy(self) -> bool:
         """True whenever a load, swap, generation, stream, or warmup holds the lock."""
-        return self._active_ops > 0 or (
+        return self._swapping or self._active_ops > 0 or (
             self._gen_lock is not None and self._gen_lock.locked()
         )
 
@@ -253,45 +279,51 @@ class DualModelManagerSafe:
         return path
 
     def _unload_current_sync(self) -> None:
-        """Close C++ handles before dropping references to prevent use-after-free."""
-        if self.current is None:
-            return
-        logger.info(f"Safe unload: closing '{self.current_type}' before swap")
-        close_fn = getattr(self.current, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception as err:
-                logger.warning(f"Error closing Llama instance cleanly: {err}")
-        del self.current
-        self.current = None
-        self.current_type = None
-        gc.collect()
+        """Close C++ handles under _thread_lock before dropping references to prevent GGML_ASSERT."""
+        with self._thread_lock:
+            if self.current is None:
+                return
+            logger.info(f"Safe unload: closing '{self.current_type}' before swap")
+            close_fn = getattr(self.current, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as err:
+                    logger.warning(f"Error closing Llama instance cleanly: {err}")
+            del self.current
+            self.current = None
+            self.current_type = None
+            gc.collect()
 
     def _load_sync(self, want: str):
         want_norm = "coding" if want == "coding" else "nontech"
-        if self.current is not None and self.current_type == want_norm:
-            return self.current
+        with self._thread_lock:
+            if self.current is not None and self.current_type == want_norm:
+                return self.current
 
-        self._unload_current_sync()
+            self._swapping = True
+            try:
+                self._unload_current_sync()
 
-        path = self._get_path(want_norm)
-        from llama_cpp import Llama
+                path = self._get_path(want_norm)
+                from llama_cpp import Llama
 
-        threads = int(os.getenv("CPU_THREADS", str(CPU_THREADS)))
-        ctx_size = 4096 if want_norm == "nontech" else 2048
-        self.current = Llama(
-            model_path=path,
-            n_ctx=ctx_size,
-            n_threads=threads,
-            n_batch=128,
-            verbose=False,
-        )
-        self.current_type = want_norm
-        logger.info(
-            f"DualModel loaded safely: {want_norm} n_ctx={ctx_size} n_batch=128 threads={threads}"
-        )
-        return self.current
+                threads = int(os.getenv("CPU_THREADS", str(CPU_THREADS)))
+                ctx_size = 4096 if want_norm == "nontech" else 2048
+                self.current = Llama(
+                    model_path=path,
+                    n_ctx=ctx_size,
+                    n_threads=threads,
+                    n_batch=128,
+                    verbose=False,
+                )
+                self.current_type = want_norm
+                logger.info(
+                    f"DualModel loaded safely: {want_norm} n_ctx={ctx_size} n_batch=128 threads={threads}"
+                )
+                return self.current
+            finally:
+                self._swapping = False
 
     async def get_model(self, want: str = "coding"):
         """Return the loaded model, loading/swapping safely under _gen_lock."""
@@ -342,14 +374,14 @@ class DualModelManagerSafe:
     async def generate_nontech_v2(
         self,
         prompt: str,
-        max_tokens: int = 512,
+        max_tokens: int = NONTECH_MAX_TOKENS,
         history: Optional[List[dict]] = None,
         history_text: str = "",
         doc_text: str = "",
     ) -> str:
-        """Qwen ChatML generation with NONTECH_STOPS, special-token cleanup, and 1 continue pass."""
+        """Qwen ChatML generation with 900 max_tokens, repeat_penalty=1.25, and deduplicated continue."""
         hist_list = _parse_history_lines(history=history, history_text=history_text)
-        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2("nontech", prompt))
+        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2("nontech", prompt), NONTECH_MAX_TOKENS)
         qwen_prompt, stops = build_qwen_prompt(hist_list, prompt, doc_text=doc_text)
 
         async with self.gen_lock:
@@ -364,24 +396,27 @@ class DualModelManagerSafe:
                     eff_tokens,
                     stops,
                     0.4,
+                    1.25,
                 )
                 raw_no_tok = _SPECIAL.sub("", clean_special_leaks(raw)).strip()
                 text = clean_nontech_output(raw)
                 if is_truncated_v2(raw_no_tok, "nontech"):
-                    logger.info("[AutoContinue-NonTech] Output truncated; running 1 continue pass...")
-                    cont_prompt = build_continue_prompt_v2("nontech", raw_no_tok, prompt)
+                    logger.info("[AutoContinue-NonTech] Output truncated; running deduplicated continue pass...")
+                    cont_prompt = build_continue_prompt_v2("nontech", text, prompt)
                     extra = await asyncio.to_thread(
                         _run_raw_completion,
                         llm,
                         cont_prompt,
                         "nontech",
-                        300,
+                        350,
                         stops,
                         0.3,
+                        1.25,
                     )
                     extra_clean = clean_nontech_output(extra)
-                    if extra_clean:
-                        text = clean_nontech_output(f"{raw_no_tok} {extra_clean}")
+                    extra_dedup = continue_without_repeat(text, extra_clean)
+                    if extra_dedup:
+                        text = clean_nontech_output(f"{text}\n{extra_dedup}")
                 return text
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
@@ -447,27 +482,32 @@ class DualModelManagerSafe:
         self,
         want: str,
         prompt: str,
-        max_tokens: int = MAX_TOKENS_CODING,
+        max_tokens: int = CODING_MAX_TOKENS,
         history_text: str = "",
         doc_text: str = "",
         history: Optional[List[dict]] = None,
     ) -> AsyncGenerator[str, None]:
-        """Stream tokens immediately with model-specific stops, then auto-continue once if truncated."""
+        """Stream tokens immediately with V3/Qwen prompt, high token budget, and auto-continue."""
         hist_list = _parse_history_lines(history=history, history_text=history_text)
         want_norm = "coding" if want == "coding" else "nontech"
-        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2(want_norm, prompt))
+        floor = CODING_MAX_TOKENS if want_norm == "coding" else NONTECH_MAX_TOKENS
+        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2(want_norm, prompt), floor)
 
         async with self.gen_lock:
             self._active_ops += 1
             try:
                 llm = await asyncio.to_thread(self._load_sync, want_norm)
-                full_prompt = build_prompt(
-                    prompt,
-                    want=want_norm,
-                    history_text=history_text,
-                    doc_text=doc_text,
-                    history=hist_list,
-                )
+                if want_norm == "coding":
+                    detected_lang = detect_lang_v3(prompt)
+                    full_prompt = build_granite_prompt_v3(prompt, detected_lang, doc_text=doc_text)
+                else:
+                    full_prompt = build_prompt(
+                        prompt,
+                        want=want_norm,
+                        history_text=history_text,
+                        doc_text=doc_text,
+                        history=hist_list,
+                    )
                 acc = []
                 async for tok in self._stream_prompt_tokens(
                     llm, full_prompt, want_norm, eff_tokens
@@ -487,19 +527,19 @@ class DualModelManagerSafe:
                         cont_prompt = build_continue_prompt(partial)
                         yield "\n"
                         async for cont_tok in self._stream_prompt_tokens(
-                            llm, cont_prompt, "coding", 300
+                            llm, cont_prompt, "coding", 350
                         ):
                             yield cont_tok
                     elif want_norm == "nontech":
-                        raw_no_tok = _SPECIAL.sub("", partial).strip()
+                        raw_no_tok = _SPECIAL.sub("", clean_special_leaks(partial)).strip()
                         if is_truncated_v2(raw_no_tok, "nontech"):
                             logger.info(
                                 "[StreamAutoContinue-NonTech] Non-tech truncated; streaming continuation..."
                             )
                             cont_prompt = build_continue_prompt_v2("nontech", raw_no_tok, prompt)
-                            yield " "
+                            yield "\n"
                             async for cont_tok in self._stream_prompt_tokens(
-                                llm, cont_prompt, "nontech", 300
+                                llm, cont_prompt, "nontech", 350
                             ):
                                 yield cont_tok
             finally:
@@ -525,18 +565,19 @@ class DualModelManagerSafe:
     async def generate_verified_coding(
         self,
         prompt: str,
-        max_tokens: int = MAX_TOKENS_CODING,
+        max_tokens: int = CODING_MAX_TOKENS,
         history_text: str = "",
         doc_text: str = "",
         raw_prompt_override: Optional[str] = None,
         lang_hint: Optional[str] = None,
     ) -> str:
         """
-        Full verified coding pipeline under _gen_lock:
-        Granite prompt + CODING_STOPS -> filename cleanup -> auto-continue if truncated -> syntax check -> 1 auto-fix pass.
+        Full verified coding pipeline under _gen_lock + _thread_lock:
+        Language lock (prompt_v3) -> CODING_STOPS_V3 -> auto-continue -> syntax check -> auto-fix -> bad-output template guard.
         """
-        filename = detect_filename(prompt)
-        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2("coding", prompt))
+        detected_lang = detect_lang_v3(prompt)
+        filename = detect_filename(prompt) if lang_hint else expected_fn_v3(prompt, detected_lang)
+        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2("coding", prompt), CODING_MAX_TOKENS)
         async with self.gen_lock:
             self._active_ops += 1
             try:
@@ -548,16 +589,17 @@ class DualModelManagerSafe:
                         raw_prompt_override,
                         "coding",
                         eff_tokens,
+                        CODING_STOPS_V3,
                     )
                 else:
+                    v3_prompt = build_granite_prompt_v3(prompt, detected_lang, doc_text=doc_text)
                     out = await asyncio.to_thread(
-                        generate_dual,
+                        _run_raw_completion,
                         llm,
-                        prompt,
+                        v3_prompt,
                         "coding",
                         eff_tokens,
-                        history_text,
-                        doc_text,
+                        CODING_STOPS_V3,
                     )
 
                 if is_code_truncated(out, prompt=prompt, lang_hint=lang_hint) or is_truncated_v2(out, "coding"):
@@ -569,7 +611,8 @@ class DualModelManagerSafe:
                         llm,
                         build_continue_prompt(out),
                         "coding",
-                        300,
+                        350,
+                        CODING_STOPS_V3,
                     )
                     out = stitch_continuation(out, cont)
 
@@ -577,7 +620,7 @@ class DualModelManagerSafe:
                     out = clean_coding_output(out, filename)
 
                 ok, err, lang = await asyncio.to_thread(
-                    check_syntax, out, prompt, lang_hint
+                    check_syntax, out, prompt, lang_hint or detected_lang
                 )
                 if not ok and err:
                     logger.warning(
@@ -589,36 +632,47 @@ class DualModelManagerSafe:
                         build_autofix_prompt(out, err),
                         "coding",
                         eff_tokens,
+                        CODING_STOPS_V3,
                     )
                     if fixed:
                         if not raw_prompt_override:
                             fixed = clean_coding_output(fixed, filename)
                         fix_ok, _, _ = await asyncio.to_thread(
-                            check_syntax, fixed, prompt, lang_hint
+                            check_syntax, fixed, prompt, lang_hint or detected_lang
                         )
                         if fix_ok or len(fixed) >= len(out) // 2:
                             out = fixed
+
+                if not raw_prompt_override and is_bad_coding_output(out, detected_lang):
+                    logger.warning(f"[CodingGuard] Bad/greeting output detected for lang={detected_lang}; returning verified template.")
+                    out = get_template(detected_lang, prompt)
 
                 return out
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
 
+    def _warm_sync(self, want: str) -> bool:
+        """Execute 1-token warmup strictly under _thread_lock to prevent GGML_ASSERT on closed context."""
+        with self._thread_lock:
+            if self._swapping:
+                return False
+            llm = self._load_sync(want)
+            if llm is None or self._swapping:
+                return False
+            llm("Hi", max_tokens=1, temperature=0.0)
+            return True
+
     async def warm(self, want: str = "coding") -> bool:
-        """Run a 1-token warmup if idle; skip safely if an operation is already running."""
+        """Run a 1-token warmup inside gen_lock + _thread_lock; skip cleanly if busy/swapping."""
         if self.is_busy:
-            logger.debug("[WarmupSafe] Skipping warm tick: model is currently busy.")
+            logger.debug("[WarmupSafe] Skipping warm tick: model is currently busy or swapping.")
             return False
         async with self.gen_lock:
+            if self._swapping:
+                return False
             self._active_ops += 1
             try:
-                llm = await asyncio.to_thread(self._load_sync, want)
-                await asyncio.to_thread(
-                    llm,
-                    "Hi",
-                    max_tokens=1,
-                    temperature=0.0,
-                )
-                return True
+                return await asyncio.to_thread(self._warm_sync, want)
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
 

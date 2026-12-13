@@ -550,6 +550,124 @@ def test_16_fixes_and_neon_db():
         if prev_db is not None:
             os.environ["DATABASE_URL"] = prev_db
 
+def test_5_pipeline_fixes():
+    import asyncio
+    import tempfile
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    from router import identify_message
+    from services.doc_context import extract_pdf_projects, split_attached_message, get_doc_context
+    from services.prompt_v3 import detect_language, build_granite_prompt_v3, is_bad_coding_output
+    from services.fix_all_v2 import continue_without_repeat, get_cache_key
+    from services.image_analyzer import analyze_image
+    from services.dual_model_manager_safe import DualModelManagerSafe, NONTECH_MAX_TOKENS, CODING_MAX_TOKENS
+    from session_memory import session_memory_store
+
+    # Cause 1: Coding & doc prompts must NEVER route to greeting/identity
+    assert identify_message("print('Hello World') iska file naam batao") != "identity"
+    assert identify_message("Calculator banao Python me") == "coding"
+    assert identify_message("Is pdf me kitne project hain?", has_doc=True) != "greeting"
+    assert identify_message("hi", has_doc=True) == "normal"
+
+    # Cause 2: Prompt V3 Python default + bad coding output guard
+    assert detect_language("Calculator banao") == "Python"
+    assert detect_language("Express me API banao") == "JavaScript"
+    p_v3 = build_granite_prompt_v3("Calculator banao", "Python", "Sample doc")
+    assert "Sirf Python me code do" in p_v3 and "Sample doc" in p_v3
+    assert is_bad_coding_output("Main Somi hu! Batao kya banana hai", "Python") is True
+    assert is_bad_coding_output("File: main.py\n```python\ndef greet():\n    print('Hello World')\ngreet()\n```", "Python") is False
+
+    # Cause 3: Token floors + continue dedup + doc_hash cache key
+    assert NONTECH_MAX_TOKENS >= 900 and CODING_MAX_TOKENS >= 1200
+    deduped = continue_without_repeat(
+        "1. Red Fort ek historic monument hai\n2. India Gate",
+        "1. Red Fort ek historic monument hai\n3. Qutub Minar Delhi me hai."
+    )
+    assert "Red Fort" not in deduped and "Qutub Minar" in deduped
+    assert get_cache_key("nontech", "same", 900, doc_hash="aaa") != get_cache_key("nontech", "same", 900, doc_hash="bbb")
+
+    # Cause 4: PDF project deterministic extraction + split_attached_message + Image analysis
+    sample_pdf = "\n".join(f"{i}. Project {i} - React + Node.js - Demo app {i}" for i in range(1, 11))
+    projects = extract_pdf_projects(sample_pdf)
+    assert len(projects) == 10 and "Project 2" in projects[1]
+
+    raw_att = (
+        "[ATTACHED FILE: ideas.pdf (pdf)]\n"
+        "--- BEGIN FILE CONTENT ---\n"
+        + sample_pdf
+        + "\n--- END FILE CONTENT ---\nUser Question: kitne project hain?"
+    )
+    clean_q, ext_doc = split_attached_message(raw_att)
+    assert clean_q == "kitne project hain?" and "Project 10" in ext_doc
+
+    sess = session_memory_store.get_or_create("test_pdf_sess_5")
+    try:
+        sess.pin_document("ideas.pdf", sample_pdf, "10 projects")
+        doc_txt, doc_h = get_doc_context("test_pdf_sess_5", "kitne project")
+        assert doc_h and "Project 10" in doc_txt
+    finally:
+        import shutil
+        shutil.rmtree(Path("./pinned_docs/test_pdf_sess_5"), ignore_errors=True)
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        img_p = Path(tf.name)
+    try:
+        im = Image.new("RGB", (200, 200), (0, 0, 0))
+        dr = ImageDraw.Draw(im)
+        dr.arc([30, 30, 170, 170], start=230, end=130, fill=(255, 255, 255), width=10)
+        im.save(img_p)
+        img_desc = analyze_image(str(img_p))
+        assert "IMAGE ANALYSIS" in img_desc and ("black" in img_desc.lower() or "kaala" in img_desc.lower())
+    finally:
+        img_p.unlink(missing_ok=True)
+
+    # Cause 5: Warmup skips safely while _swapping=True
+    mgr = DualModelManagerSafe()
+    mgr._swapping = True
+    called = []
+    mgr.current = lambda *a, **kw: called.append(a)
+    assert asyncio.run(mgr.warm()) is False
+    assert called == []
+
+def test_notes_and_feedback_learning():
+    import tempfile
+    from pathlib import Path
+    import services.feedback_store as fb_store
+    import services.notes_store as notes_store
+
+    orig_fb = fb_store._FILE
+    orig_notes = notes_store._NOTES_FILE
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            fb_store._FILE = Path(td) / "fb.jsonl"
+            notes_store._NOTES_FILE = Path(td) / "notes.json"
+
+            # 1. Good feedback preserves style preference for session
+            res_g = fb_store.save_feedback(
+                "p_g", "Express API", "```js\napp.get('/', ...)\n```", "good", False, session_id="s_learn"
+            )
+            assert res_g["ok"] is True
+            assert "KEEP STYLE" in fb_store.get_session_guidance("s_learn")
+
+            # 2. Bad feedback with reason records correction rule
+            res_b = fb_store.save_feedback(
+                "p_b", "Calculator", "console.log(1)", "bad", True, reason="Python me do", session_id="s_learn"
+            )
+            assert res_b["ok"] is True and res_b["reason"] == "Python me do"
+            assert "FIX RULE" in fb_store.get_session_guidance("s_learn")
+            assert "Python me do" in fb_store.get_session_guidance("s_learn")
+
+            # 3. Notes create + retrieve + HTML note rendering
+            n = notes_store.create_shared_note("Explain Express", "## Summary\nExpress is fast.", session_id="s_learn")
+            assert n["ok"] is True and n["url"].startswith("/notes/note_")
+            loaded = notes_store.get_shared_note(n["note_id"])
+            assert loaded is not None and loaded["title"] == "Explain Express"
+            html_out = notes_store.render_note_html(loaded)
+            assert "Somi" in html_out and "Explain Express" in html_out and "Download .md" in html_out
+    finally:
+        fb_store._FILE = orig_fb
+        notes_store._NOTES_FILE = orig_notes
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -571,4 +689,6 @@ if __name__ == '__main__':
     test_fix_all_v2_and_feedback_and_chat_ui()
     test_web_both_tavily_and_duckduckgo_fallback()
     test_16_fixes_and_neon_db()
+    test_5_pipeline_fixes()
+    test_notes_and_feedback_learning()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

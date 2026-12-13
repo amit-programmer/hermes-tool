@@ -121,7 +121,8 @@ from services.dual_model_manager_safe import (
     stream_dual,
 )
 from services.big_code_engine import is_big_code_request, run_big_code_workflow
-from services.feedback_store import get_counts, save_feedback
+from services.feedback_store import get_counts, get_session_guidance, save_feedback
+from services.notes_store import create_shared_note, get_shared_note, render_note_html
 from services.fix_all_issues import format_history_for_route, is_cache_enabled
 from services.fix_all_v2 import (
     clean_coding_output,
@@ -140,6 +141,12 @@ from services.neon_db import (
     save_feedback as neon_save_feedback,
     search_old_chats as neon_search_chats,
 )
+from services.doc_context import (
+    extract_pdf_projects,
+    get_doc_context,
+    split_attached_message,
+)
+from services.image_analyzer import analyze_image
 from services.web_both import (
     format_web_context,
     format_web_sources,
@@ -351,6 +358,8 @@ class ChatCompletionRequest(BaseModel):
     stop: Optional[Union[str, List[str]]] = None
     session_id: Optional[str] = None
     retry: Optional[bool] = False
+    feedback_reason: Optional[str] = None
+    previous_response: Optional[str] = None
 
 
 
@@ -540,6 +549,8 @@ async def handle_chat(
     history_list: Optional[list] = None,
     retry: bool = False,
     session_id: Optional[str] = None,
+    feedback_reason: Optional[str] = None,
+    previous_response: Optional[str] = None,
 ) -> str:
     """
     Unified Central Brain Pipeline (V4 Warm Pool + Dual-Model CPU + Fix V2 + Neon):
@@ -550,15 +561,24 @@ async def handle_chat(
     5. History Limit -> Strict 2 (coding/browser) or 4 (nontech), backed by Neon when enabled
     6. Persist chat to Neon asynchronously at end
     """
-    msg = (message or "").strip()
-    if not msg:
+    raw_msg = (message or "").strip()
+    if not raw_msg:
         return ""
 
     t_chat_start = time.time()
-    route = identify_message(msg)
+    msg, inline_doc = split_attached_message(raw_msg)
+    if not msg:
+        msg = raw_msg
 
-    # 1. Fast-Path: Greeting (<1ms, intro only on first turn of a session)
-    if route == "greeting":
+    # Resolve doc_text + doc_hash BEFORE routing so coding/doc asks NEVER hit greeting fallback
+    doc_text, doc_hash = get_doc_context(session_id, msg, fallback_doc_text=inline_doc or doc_text)
+    has_doc = bool(doc_text)
+    route = identify_message(msg, has_doc=has_doc)
+    want = "coding" if is_coding(msg) else "nontech"
+    skip_greeting = (want == "coding") or has_doc
+
+    # 1. Fast-Path: Greeting (<1ms, intro only on first turn of a session; NEVER when coding or doc active)
+    if route == "greeting" and not skip_greeting:
         existing_hist = []
         if session_id:
             existing_hist = await asyncio.to_thread(neon_get_history, session_id, 1)
@@ -570,16 +590,49 @@ async def handle_chat(
             return "Haan bolo! Aaj kya kaam karna hai?"
         return GREETING_TEMPLATES[0]
 
-    # 2. Fast-Path: Identity (<1ms, short non-repeating answer)
-    if route == "identity":
+    # 2. Fast-Path: Identity (<1ms, short non-repeating answer; NEVER when coding or doc active)
+    if route == "identity" and not skip_greeting:
         return "Main Somi hu. Tumhari coding aur AI assistant. Batao aaj kya banana hai?"
 
-    # 3. Dual Router + Full-Prompt Cache (respects CACHE_ENABLED; retry & live_web bypass cache)
-    want = "coding" if is_coding(msg) else "nontech"
+    # 2B. Deterministic PDF project shortcut (100% accurate count & numbered lookup without hallucination)
+    if has_doc and ("pdf" in doc_text.lower() or "1." in doc_text):
+        p_low = msg.lower()
+        projects = extract_pdf_projects(doc_text)
+        if projects:
+            if any(k in p_low for k in ("kitne project", "how many project", "total project", "project ideas", "saare project", "list project")):
+                lines = [f"Total {len(projects)} project ideas hain:"]
+                lines.extend(f"{i + 1}. {p}" for i, p in enumerate(projects))
+                return "\n".join(lines)
+            m_num = re.search(r"\b(\d+)\s*(?:number|no\.?|wala|nd|rd|th)?\b", p_low)
+            if m_num and ("project" in p_low or "number" in p_low or "wala" in p_low):
+                idx = int(m_num.group(1))
+                if 1 <= idx <= len(projects):
+                    return f"{idx} number wala project: {projects[idx - 1]}"
+            if "voice" in p_low and ("feature" in p_low or "project" in p_low or "pdf" in p_low or "kya hai" in p_low):
+                voice_hits = [p for p in projects if any(w in p.lower() for w in ("voice", "whisper", "audio", "speech"))]
+                if voice_hits:
+                    return "Voice wala feature / project PDF me:\n" + "\n".join(f"- {v}" for v in voice_hits)
+
+    # 3. Dual Router + Full-Prompt Cache (respects CACHE_ENABLED; retry, live_web & doc_text bypass cache)
+    reason_txt = (feedback_reason or "").strip()
+    if reason_txt:
+        retry = True
+    guidance_lines = []
+    sess_guidance = get_session_guidance(session_id or "")
+    if sess_guidance:
+        guidance_lines.append(sess_guidance)
+    if reason_txt:
+        guidance_lines.append(f"USER CORRECTION FOR THIS RETRY (MUST FOLLOW): {reason_txt}")
+    gen_msg = f"{msg}\n\n[Apply User Feedback Fix: {reason_txt}]" if reason_txt else msg
+    gen_doc_base = doc_text
+    if guidance_lines:
+        g_block = "USER STYLE & FEEDBACK RULES:\n" + "\n".join(guidance_lines)
+        gen_doc_base = f"{doc_text}\n\n{g_block}".strip() if doc_text else g_block
+
     live_web = (want == "nontech") and needs_fresh_web(msg)
     effective_max = resolve_max_tokens_v2(want, msg)
-    scoped_msg = get_cache_key(want, msg, effective_max)
-    cache_allowed = is_cache_enabled() and not retry and not live_web
+    scoped_msg = get_cache_key(want, msg, effective_max, doc_hash=doc_hash)
+    cache_allowed = is_cache_enabled() and not retry and not live_web and not has_doc and not reason_txt
 
     if cache_allowed:
         cached = cache_manager.get(scoped_msg)
@@ -638,28 +691,28 @@ async def handle_chat(
                 except Exception as e:
                     logger.warning(f"ZeroGPU fallback to DualModel coding CPU: {e}")
                     ans = await safe_dual_manager.generate_verified_coding(
-                        msg,
+                        gen_msg,
                         max_tokens=effective_max,
                         history_text=history_text,
-                        doc_text=doc_text,
+                        doc_text=gen_doc_base,
                     )
             else:
                 logger.info(f"Routing request to DualModel CPU (want={want}, route={route}, max_tokens={effective_max})...")
                 if want == "coding":
                     if is_big_code_request(msg):
                         logger.info("Routing Big Code multi-file project request through 5-Step Big Code Engine...")
-                        proj = await run_big_code_workflow(msg, safe_dual_manager)
+                        proj = await run_big_code_workflow(gen_msg, safe_dual_manager)
                         ans = proj["markdown"]
                     else:
                         ans = await safe_dual_manager.generate_verified_coding(
-                            msg,
+                            gen_msg,
                             max_tokens=effective_max,
                             history_text=history_text,
-                            doc_text=doc_text,
+                            doc_text=gen_doc_base,
                         )
                 else:
                     web_res = None
-                    merged_doc = doc_text
+                    merged_doc = gen_doc_base
                     if live_web:
                         logger.info(f"[WebBoth] Fetching live data for: {msg[:40]}...")
                         web_res = await asyncio.to_thread(search_both, msg)
@@ -670,11 +723,11 @@ async def handle_chat(
                             return ans
                         web_source_used = web_res.get("source", "")
                         web_ctx = format_web_context(web_res)
-                        merged_doc = f"{web_ctx}\n\n{doc_text}".strip() if doc_text else web_ctx
+                        merged_doc = f"{web_ctx}\n\n{gen_doc_base}".strip() if gen_doc_base else web_ctx
 
                     try:
                         ans = await safe_dual_manager.generate_nontech_v2(
-                            msg,
+                            gen_msg,
                             max_tokens=effective_max,
                             history=bounded_history,
                             history_text=history_text,
@@ -702,6 +755,7 @@ async def handle_chat(
         if cache_allowed and ans:
             cache_manager.set(scoped_msg, ans)
 
+        history_ans = (ans or "").split("\nSources")[0].strip()
         elapsed_ms = int((time.time() - t_chat_start) * 1000)
         model_label = "Granite-3B" if want == "coding" else "Qwen-1.5B"
         await asyncio.to_thread(
@@ -709,7 +763,7 @@ async def handle_chat(
             session_id or "default",
             want,
             msg,
-            ans or "",
+            history_ans,
             model_label,
             web_source_used,
             len((ans or "").split()),
@@ -753,34 +807,41 @@ async def chat_completions(req: ChatCompletionRequest):
     target_model = req.model or MODEL_ID
 
     # Session Memory recording & compact history/doc extraction (max 600 / 1200 chars)
+    clean_last_msg, inline_doc = split_attached_message(last_user_msg)
+    if not clean_last_msg:
+        clean_last_msg = last_user_msg
+
     session = None
-    doc_text = ""
     if req.session_id:
         session = session_memory_store.get_or_create(req.session_id)
-        session.add_message("user", last_user_msg)
-        doc_text = (session.get_pinned_context_block() or "")[:FAST_SETTINGS.get("doc_max_chars", 1200)]
+        session.add_message("user", clean_last_msg)
 
-    want_peek = "coding" if is_coding(last_user_msg) else "nontech"
-    live_peek = (want_peek == "nontech") and needs_fresh_web(last_user_msg)
+    doc_text, doc_hash = get_doc_context(req.session_id, clean_last_msg, fallback_doc_text=inline_doc)
+    has_doc = bool(doc_text)
+
+    want_peek = "coding" if is_coding(clean_last_msg) else "nontech"
+    live_peek = (want_peek == "nontech") and needs_fresh_web(clean_last_msg)
     hist_list = format_history_for_route(
-        [{"role": m.role, "content": m.content.strip()} for m in req.messages[:-1] if m.content],
+        [{"role": m.role, "content": m.content.strip().split("\nSources")[0].strip()} for m in req.messages[:-1] if m.content],
         want_peek,
         is_browser=live_peek,
     )
     hist_turns = [f"{h['role']}:{h['content']}" for h in hist_list[-2:]]
     history_text = "\n".join(hist_turns)[-600:]
-    eff_max = resolve_max_tokens_v2(want_peek, last_user_msg)
+    eff_max = resolve_max_tokens_v2(want_peek, clean_last_msg)
 
     # 1. Real-time Streaming (SSE): Instant on fast-path/cache, true token-by-token on Dual CPU
-    scoped_peek = get_cache_key(want_peek, last_user_msg, eff_max)
-    is_retry = bool(req.retry)
+    reason_req = (req.feedback_reason or "").strip()
+    scoped_peek = get_cache_key(want_peek, clean_last_msg, eff_max, doc_hash=doc_hash)
+    is_retry = bool(req.retry) or bool(reason_req)
     if req.stream:
-        route_peek = identify_message(last_user_msg)
+        route_peek = identify_message(clean_last_msg, has_doc=has_doc)
         is_fast_path = (
-            route_peek in ("greeting", "identity")
-            or (is_cache_enabled() and not is_retry and not live_peek and cache_manager.has(scoped_peek))
-            or (want_peek == "coding" and is_big_code_request(last_user_msg))
+            (route_peek in ("greeting", "identity") and want_peek != "coding" and not has_doc and not reason_req)
+            or (is_cache_enabled() and not is_retry and not live_peek and not has_doc and not reason_req and cache_manager.has(scoped_peek))
+            or (want_peek == "coding" and is_big_code_request(clean_last_msg))
             or live_peek
+            or has_doc
         )
 
         async def event_generator():
@@ -807,9 +868,11 @@ async def chat_completions(req: ChatCompletionRequest):
                         history_list=hist_list,
                         retry=is_retry,
                         session_id=req.session_id,
+                        feedback_reason=reason_req,
+                        previous_response=req.previous_response,
                     )
                     if session and ans:
-                        session.add_message("assistant", ans)
+                        session.add_message("assistant", ans.split("\nSources")[0].strip())
                     words = ans.split(" ")
                     for i, word in enumerate(words):
                         chunk = {
@@ -828,12 +891,19 @@ async def chat_completions(req: ChatCompletionRequest):
                 else:
                     # True token-by-token Dual CPU streaming serialized under _gen_lock (with V2 stops + continue)
                     acc = []
+                    stream_prompt = f"{clean_last_msg}\n\n[Apply User Feedback Fix: {reason_req}]" if reason_req else clean_last_msg
+                    sess_g = get_session_guidance(req.session_id or "")
+                    g_lines = ([sess_g] if sess_g else []) + ([f"USER CORRECTION FOR THIS RETRY (MUST FOLLOW): {reason_req}"] if reason_req else [])
+                    stream_doc = doc_text
+                    if g_lines:
+                        gb = "USER STYLE & FEEDBACK RULES:\n" + "\n".join(g_lines)
+                        stream_doc = f"{doc_text}\n\n{gb}".strip() if doc_text else gb
                     async for tok in safe_dual_manager.stream_verified_safe(
                         want_peek,
-                        last_user_msg,
+                        stream_prompt,
                         max_tokens=eff_max,
                         history_text=history_text,
-                        doc_text=doc_text,
+                        doc_text=stream_doc,
                         history=hist_list,
                     ):
                         acc.append(tok)
@@ -854,18 +924,19 @@ async def chat_completions(req: ChatCompletionRequest):
                     if want_peek == "nontech":
                         full_text = clean_nontech_output(raw_joined)
                     else:
-                        full_text = clean_coding_output(raw_joined, detect_filename(last_user_msg))
+                        full_text = clean_coding_output(raw_joined, detect_filename(clean_last_msg))
                     if full_text:
-                        if is_cache_enabled() and not live_peek:
+                        if is_cache_enabled() and not live_peek and not has_doc:
                             cache_manager.set(scoped_peek, full_text)
+                        clean_hist_text = full_text.split("\nSources")[0].strip()
                         if session:
-                            session.add_message("assistant", full_text)
+                            session.add_message("assistant", clean_hist_text)
                         await asyncio.to_thread(
                             neon_save_chat,
                             req.session_id or "default",
                             want_peek,
-                            last_user_msg,
-                            full_text,
+                            clean_last_msg,
+                            clean_hist_text,
                             "Granite-3B" if want_peek == "coding" else "Qwen-1.5B",
                             "",
                             len(full_text.split()),
@@ -922,11 +993,13 @@ async def chat_completions(req: ChatCompletionRequest):
         history_list=hist_list,
         retry=is_retry,
         session_id=req.session_id,
+        feedback_reason=reason_req,
+        previous_response=req.previous_response,
     )
     duration = time.time() - start_t
 
     if session and ans:
-        session.add_message("assistant", ans)
+        session.add_message("assistant", ans.split("\nSources")[0].strip())
 
     # 2. Non-Streaming JSON Response
     prompt_tokens = max(len(last_user_msg.split()), 1)
@@ -1058,25 +1131,60 @@ async def serve_chat_v2_page():
 
 @app.post('/v1/feedback')
 async def feedback_endpoint(req: Request):
-    """Save Good/Bad/Retry feedback to JSONL and Neon Postgres when configured."""
+    """Save Good/Bad/Retry feedback + optional bad reason to JSONL, session style memory, and Neon Postgres."""
     body = await req.json()
+    sid = body.get("session_id", "default")
+    reason = body.get("reason", "")
     res = save_feedback(
         body.get("prompt_id", ""),
         body.get("prompt_text", ""),
         body.get("response_text", ""),
         body.get("rating", ""),
         body.get("retry", False),
+        reason=reason,
+        session_id=sid,
     )
     if res.get("ok"):
         await asyncio.to_thread(
             neon_save_feedback,
-            body.get("session_id", "default"),
+            sid,
             body.get("message_id"),
             body.get("rating", ""),
             body.get("prompt_text", ""),
             body.get("response_text", ""),
+            reason=reason,
         )
+        res["guidance"] = get_session_guidance(sid)
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+@app.post('/v1/notes')
+async def create_note_endpoint(req: Request):
+    """Create a persistent shareable & exportable Notes link for any assistant response."""
+    body = await req.json()
+    res = create_shared_note(
+        prompt_text=body.get("prompt_text", ""),
+        response_text=body.get("response_text", ""),
+        title=body.get("title", ""),
+        session_id=body.get("session_id", "default"),
+    )
+    if not res.get("ok"):
+        return JSONResponse(res, status_code=400)
+    base_url = str(req.base_url).rstrip("/")
+    res["full_url"] = f"{base_url}{res['url']}"
+    return JSONResponse(res, status_code=200)
+
+
+@app.get('/notes/{note_id}', response_class=HTMLResponse)
+async def view_shared_note(note_id: str):
+    """Open shared response link formatted like clean printable/exportable Notes."""
+    note = get_shared_note(note_id)
+    if not note:
+        return HTMLResponse(
+            "<html><body style='font-family:sans-serif;padding:40px'><h2>Note not found</h2><p>Yeh note link expire ho gaya ya galat hai.</p><a href='/'>Back to Chat</a></body></html>",
+            status_code=404,
+        )
+    return HTMLResponse(content=render_note_html(note), status_code=200)
 
 
 @app.get('/v1/feedback')
@@ -1841,8 +1949,28 @@ def extract_image(filename: str, file_bytes: bytes, size_kb: float) -> dict:
         if exif_details:
             meta_lines.append("- **EXIF Metadata:**\n" + "\n".join(exif_details))
 
+        import tempfile
+        suffix = os.path.splitext(filename)[1] or ".png"
+        tmp_img_path = None
+        ocr_analysis = ""
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
+                tf.write(file_bytes)
+                tmp_img_path = tf.name
+            ocr_analysis = analyze_image(tmp_img_path)
+        except Exception as img_err:
+            ocr_analysis = f"IMAGE ANALYSIS fallback (error: {img_err})"
+        finally:
+            if tmp_img_path and os.path.exists(tmp_img_path):
+                try:
+                    os.unlink(tmp_img_path)
+                except OSError:
+                    pass
+
         summary = f"Image ({width}×{height}px, {img_format})"
-        meta_lines.append(f"\n*(Image attachment: {width}×{height}px, format: {img_format}, mode: {img_mode}. Metadata parsed cleanly without external OCR engine.)*")
+        if ocr_analysis:
+            meta_lines.append("")
+            meta_lines.append(ocr_analysis)
 
         full_doc = "\n".join(meta_lines)
         return {
@@ -1853,8 +1981,8 @@ def extract_image(filename: str, file_bytes: bytes, size_kb: float) -> dict:
                 "height": height,
                 "format": img_format,
                 "color_mode": img_mode,
-                "ocr_status": "disabled",
-                "word_count": 0
+                "ocr_status": "enabled" if ocr_analysis else "disabled",
+                "word_count": len(ocr_analysis.split()),
             },
             "error": None
         }
@@ -2756,7 +2884,9 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
     }
     .msg-row {
       display: flex;
-      gap: 12px;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 6px;
       animation: slideIn 0.2s ease-out;
     }
     @keyframes slideIn {
@@ -2764,7 +2894,112 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       to { opacity: 1; transform: translateY(0); }
     }
     .msg-row.user {
-      justify-content: flex-end;
+      align-items: flex-end;
+    }
+    .msg-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .msg-act-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--card-border);
+      background: var(--card-bg);
+      color: var(--text-sub);
+      font-size: 0.74rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .msg-act-btn:hover {
+      border-color: #3b82f6;
+      color: var(--text-heading);
+    }
+    .msg-act-btn svg {
+      width: 12px;
+      height: 12px;
+      flex-shrink: 0;
+    }
+    .msg-act-btn.active-good {
+      background: rgba(16, 185, 129, 0.15);
+      border-color: #10b981;
+      color: #059669;
+    }
+    .msg-act-btn.active-bad {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: #ef4444;
+      color: #dc2626;
+    }
+    .msg-inline-box {
+      max-width: 86%;
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--card-border);
+      background: var(--card-bg);
+      box-shadow: 0 4px 12px var(--card-shadow);
+    }
+    .msg-inline-chips {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin: 6px 0 8px;
+    }
+    .msg-chip {
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      background: transparent;
+      color: var(--text-sub);
+      font-size: 0.72rem;
+      cursor: pointer;
+    }
+    .msg-chip:hover {
+      border-color: #3b82f6;
+      color: #3b82f6;
+    }
+    .msg-inline-row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .msg-inline-input, .msg-edit-ta {
+      flex: 1;
+      min-width: 180px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--card-border);
+      background: transparent;
+      color: var(--text-heading);
+      font-family: inherit;
+      font-size: 0.82rem;
+    }
+    .msg-edit-ta {
+      width: 100%;
+      min-height: 68px;
+      margin-bottom: 8px;
+      resize: vertical;
+    }
+    .note-export-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      background: rgba(16, 185, 129, 0.1);
+      font-size: 0.76rem;
+    }
+    .note-export-pill a {
+      color: #059669;
+      font-weight: 600;
+      text-decoration: none;
     }
     .bubble {
       padding: 14px 18px;
@@ -3647,12 +3882,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
 
       heroView.style.display = "none";
       messagesStream.style.display = "flex";
-      messagesStream.innerHTML = "";
-
-      conversation.forEach(msg => {
-        appendRenderedBubble(msg.role, msg.content, msg.attachment);
-      });
-
+      rerenderConversation();
       renderHistoryUI();
       chatScroll.scrollTop = chatScroll.scrollHeight;
     }
@@ -3700,14 +3930,232 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
         .replace(/>/g, "&gt;");
     }
 
-    function appendRenderedBubble(role, content, attachment) {
+    const PG_ICONS = {
+      copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+      edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+      good: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3 3 0 0 1 3 3.88Z"/></svg>',
+      bad: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3 3 0 0 1-3-3.88Z"/></svg>',
+      reset: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+      export: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/></svg>'
+    };
+
+    function mkPgBtn(label, iconHtml, onClick) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "msg-act-btn";
+      b.innerHTML = iconHtml + "<span></span>";
+      b.querySelector("span").textContent = label;
+      b.onclick = onClick;
+      return b;
+    }
+
+    async function pgCopy(txt, btnEl) {
+      try {
+        await navigator.clipboard.writeText(txt || "");
+        if (btnEl) {
+          const sp = btnEl.querySelector("span");
+          const prev = sp ? sp.textContent : "";
+          if (sp) { sp.textContent = "Copied!"; setTimeout(() => { sp.textContent = prev; }, 1400); }
+        }
+      } catch {}
+    }
+
+    function getPromptForAsst(idx) {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (conversation[i] && conversation[i].role === "user") return conversation[i].content || "";
+      }
+      return "";
+    }
+
+    function persistCurrentSession() {
+      let sessions = getStoredSessions();
+      let sess = sessions.find(s => s.id === currentSessionId);
+      if (sess) {
+        sess.messages = conversation;
+        saveSessions(sessions);
+      }
+    }
+
+    async function pgSendFeedback(promptTxt, respTxt, rating, retryFlag, reasonTxt) {
+      try {
+        await fetch("/v1/feedback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: currentSessionId || "default",
+            prompt_id: "pg_" + Date.now(),
+            prompt_text: promptTxt || "",
+            response_text: respTxt || "",
+            rating: rating,
+            reason: reasonTxt || "",
+            retry: !!retryFlag
+          })
+        });
+      } catch {}
+    }
+
+    async function pgExportNote(msgIdx, btnEl) {
+      const m = conversation[msgIdx];
+      if (!m || !m.content) return;
+      const pTxt = getPromptForAsst(msgIdx);
+      try {
+        const res = await fetch("/v1/notes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: currentSessionId || "default",
+            prompt_text: pTxt,
+            response_text: m.content
+          })
+        });
+        const data = await res.json();
+        if (data.ok && data.url) {
+          m.noteUrl = data.url;
+          persistCurrentSession();
+          const absUrl = data.full_url || (window.location.origin + data.url);
+          await pgCopy(absUrl, btnEl);
+          rerenderConversation();
+        }
+      } catch {}
+    }
+
+    async function streamAssistantAt(asstIdx, promptTxt, isRetry, feedbackReason, prevBadResp) {
+      if (isGenerating) return;
+      isGenerating = true;
+      setButtonState(true);
+      abortController = new AbortController();
+
+      conversation[asstIdx].content = "";
+      conversation[asstIdx].rating = null;
+      conversation[asstIdx].askingReason = false;
+      conversation[asstIdx].noteUrl = null;
+      rerenderConversation();
+
+      const targetRow = messagesStream.querySelector(`[data-msg-idx="${asstIdx}"]`);
+      const contentEl = targetRow ? targetRow.querySelector(".pg-asst-content") : null;
+      const metaEl = targetRow ? targetRow.querySelector(".telemetry-meta") : null;
+      if (contentEl) {
+        contentEl.innerHTML = `<div class="thinking-dots"><span class="dot-pulse"></span><span class="dot-pulse"></span><span class="dot-pulse"></span><span>${feedbackReason ? "Fixing response based on feedback..." : "Regenerating response..."}</span></div>`;
+      }
+
+      const startTime = performance.now();
+      let tokenCount = 0;
+      let fullResponse = "";
+      try {
+        const histMsgs = conversation.slice(0, asstIdx).map(m => ({ role: m.role, content: m.content }));
+        const res = await fetch("/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "Qwen/Qwen2.5-Coder-3B-Instruct",
+            session_id: currentSessionId,
+            messages: histMsgs.length ? histMsgs : [{ role: "user", content: promptTxt }],
+            retry: !!isRetry,
+            feedback_reason: feedbackReason || null,
+            previous_response: prevBadResp || null,
+            stream: true
+          }),
+          signal: abortController.signal
+        });
+        if (!res.ok) throw new Error("HTTP error " + res.status);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        if (contentEl) contentEl.innerHTML = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\\n");
+          buffer = lines.pop();
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data: ")) continue;
+            const dataStr = trimmed.slice(6);
+            if (dataStr === "[DONE]") break;
+            try {
+              const parsed = JSON.parse(dataStr);
+              const delta = parsed.choices?.[0]?.delta?.content || "";
+              if (delta) {
+                fullResponse += delta;
+                tokenCount++;
+                if (contentEl) scheduleBatchedStreamRender(contentEl, fullResponse);
+              }
+            } catch {}
+          }
+        }
+        if (renderRafId) { cancelAnimationFrame(renderRafId); renderRafId = null; }
+        conversation[asstIdx].content = fullResponse;
+        const dur = ((performance.now() - startTime) / 1000).toFixed(2);
+        const tps = tokenCount > 0 ? (tokenCount / Math.max(dur, 0.1)).toFixed(1) : 0;
+        conversation[asstIdx].meta = `⚡ ${dur}s • ${tps} tok/s • Somi`;
+        persistCurrentSession();
+      } catch (err) {
+        if (err.name === "AbortError") {
+          conversation[asstIdx].content = fullResponse;
+          conversation[asstIdx].meta = "⚠️ Stopped by user.";
+        } else {
+          conversation[asstIdx].content = `❌ Error: ${err.message}`;
+        }
+      } finally {
+        if (renderRafId) { cancelAnimationFrame(renderRafId); renderRafId = null; }
+        isGenerating = false;
+        setButtonState(false);
+        abortController = null;
+        rerenderConversation();
+      }
+    }
+
+    function rerenderConversation() {
+      messagesStream.innerHTML = "";
+      let lastUserIdx = -1;
+      conversation.forEach((m, i) => { if (m.role === "user") lastUserIdx = i; });
+      conversation.forEach((m, idx) => {
+        appendRenderedBubble(m.role, m.content, m.attachment, idx, idx === lastUserIdx, m);
+      });
+    }
+
+    function appendRenderedBubble(role, content, attachment, msgIdx = null, isLastUser = false, msgObj = null) {
       const row = document.createElement("div");
       row.className = `msg-row ${role}`;
+      if (msgIdx !== null) row.setAttribute("data-msg-idx", String(msgIdx));
 
       const bubble = document.createElement("div");
       bubble.className = "bubble";
 
       if (role === "user") {
+        if (msgObj && msgObj.editing) {
+          const box = document.createElement("div");
+          box.className = "msg-inline-box";
+          const ta = document.createElement("textarea");
+          ta.className = "msg-edit-ta";
+          ta.value = content || "";
+          const btnRow = document.createElement("div");
+          btnRow.className = "msg-inline-row";
+          const saveBtn = mkPgBtn("Update & Regenerate", PG_ICONS.reset, async () => {
+            const updated = ta.value.trim();
+            if (!updated || isGenerating) return;
+            conversation[msgIdx].content = updated;
+            conversation[msgIdx].editing = false;
+            let nextIdx = msgIdx + 1;
+            if (conversation[nextIdx] && conversation[nextIdx].role === "assistant") {
+              conversation.splice(nextIdx + 1);
+            } else {
+              conversation.splice(msgIdx + 1);
+              conversation.push({ role: "assistant", content: "" });
+              nextIdx = msgIdx + 1;
+            }
+            persistCurrentSession();
+            await streamAssistantAt(nextIdx, updated, true, "", "");
+          });
+          saveBtn.classList.add("active-good");
+          const cancelBtn = mkPgBtn("Cancel", "", () => { msgObj.editing = false; rerenderConversation(); });
+          btnRow.append(saveBtn, cancelBtn);
+          box.append(ta, btnRow);
+          row.appendChild(box);
+          messagesStream.appendChild(row);
+          return;
+        }
         if (attachment) {
           const badge = document.createElement("div");
           badge.className = "user-attachment-badge";
@@ -3721,10 +4169,116 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
           bubble.appendChild(txt);
         }
       } else {
-        bubble.innerHTML = marked.parse(content || "");
+        const bodyDiv = document.createElement("div");
+        bodyDiv.className = "pg-asst-content";
+        bodyDiv.innerHTML = marked.parse(content || "");
+        bubble.appendChild(bodyDiv);
+        if (msgObj && msgObj.meta) {
+          const metaEl = document.createElement("div");
+          metaEl.className = "telemetry-meta";
+          metaEl.textContent = msgObj.meta;
+          bubble.appendChild(metaEl);
+        }
       }
 
       row.appendChild(bubble);
+
+      if (msgIdx !== null && (!isGenerating || role === "user")) {
+        const acts = document.createElement("div");
+        acts.className = "msg-actions";
+        if (role === "user") {
+          acts.appendChild(mkPgBtn("Copy", PG_ICONS.copy, (e) => pgCopy(content, e.currentTarget)));
+          if (isLastUser && !isGenerating) {
+            acts.appendChild(mkPgBtn("Edit", PG_ICONS.edit, () => {
+              conversation[msgIdx].editing = true;
+              rerenderConversation();
+            }));
+          }
+        } else {
+          const pTxt = getPromptForAsst(msgIdx);
+          acts.appendChild(mkPgBtn("Copy", PG_ICONS.copy, (e) => pgCopy(content, e.currentTarget)));
+          const gBtn = mkPgBtn("Good", PG_ICONS.good, async () => {
+            conversation[msgIdx].rating = "good";
+            conversation[msgIdx].askingReason = false;
+            await pgSendFeedback(pTxt, content, "good", false, "");
+            persistCurrentSession();
+            rerenderConversation();
+          });
+          if (msgObj && msgObj.rating === "good") gBtn.classList.add("active-good");
+          acts.appendChild(gBtn);
+
+          const bBtn = mkPgBtn("Bad", PG_ICONS.bad, async () => {
+            conversation[msgIdx].rating = "bad";
+            conversation[msgIdx].askingReason = !(msgObj && msgObj.askingReason);
+            await pgSendFeedback(pTxt, content, "bad", false, "");
+            persistCurrentSession();
+            rerenderConversation();
+          });
+          if (msgObj && msgObj.rating === "bad") bBtn.classList.add("active-bad");
+          acts.appendChild(bBtn);
+
+          if (pTxt && !isGenerating) {
+            acts.appendChild(mkPgBtn("Reset", PG_ICONS.reset, async () => {
+              await pgSendFeedback(pTxt, content, "bad", true, "Reset requested");
+              await streamAssistantAt(msgIdx, pTxt, true, "", "");
+            }));
+          }
+          acts.appendChild(mkPgBtn("Send & Export", PG_ICONS.export, (e) => pgExportNote(msgIdx, e.currentTarget)));
+        }
+        row.appendChild(acts);
+      }
+
+      if (role === "assistant" && msgObj && msgObj.askingReason) {
+        const pTxt = getPromptForAsst(msgIdx);
+        const box = document.createElement("div");
+        box.className = "msg-inline-box";
+        const heading = document.createElement("div");
+        heading.style.fontSize = "0.78rem";
+        heading.style.fontWeight = "600";
+        heading.textContent = "Bad response ka karan batayein (taki agle baar aur response abhi sahi mile):";
+        const chips = document.createElement("div");
+        chips.className = "msg-inline-chips";
+        const rInp = document.createElement("input");
+        rInp.className = "msg-inline-input";
+        rInp.placeholder = "Karan likho (e.g. Python me do, short rakho)...";
+        ["Code galat hai", "Adhoora / cut gaya", "Galat language", "Repeat ho raha hai", "Short me do"].forEach(ch => {
+          const c = document.createElement("button");
+          c.type = "button";
+          c.className = "msg-chip";
+          c.textContent = ch;
+          c.onclick = () => { rInp.value = ch; rInp.focus(); };
+          chips.appendChild(c);
+        });
+        const rRow = document.createElement("div");
+        rRow.className = "msg-inline-row";
+        const fixBtn = mkPgBtn("Fix Response", PG_ICONS.reset, async () => {
+          const reason = rInp.value.trim() || "Fix according to prompt accurately";
+          await pgSendFeedback(pTxt, content, "bad", true, reason);
+          await streamAssistantAt(msgIdx, pTxt, true, reason, content);
+        });
+        fixBtn.classList.add("active-good");
+        const saveBtn = mkPgBtn("Save Only", "", async () => {
+          const reason = rInp.value.trim();
+          conversation[msgIdx].askingReason = false;
+          await pgSendFeedback(pTxt, content, "bad", false, reason);
+          persistCurrentSession();
+          rerenderConversation();
+        });
+        const cancelBtn = mkPgBtn("Cancel", "", () => { conversation[msgIdx].askingReason = false; rerenderConversation(); });
+        rRow.append(rInp, fixBtn, saveBtn, cancelBtn);
+        box.append(heading, chips, rRow);
+        row.appendChild(box);
+      }
+
+      if (role === "assistant" && msgObj && msgObj.noteUrl) {
+        const pill = document.createElement("div");
+        pill.className = "note-export-pill";
+        const absUrl = window.location.origin + msgObj.noteUrl;
+        pill.innerHTML = `<span>Note Ready:</span> <a href="${msgObj.noteUrl}" target="_blank" rel="noopener">Open Note ↗</a>`;
+        pill.appendChild(mkPgBtn("Copy Link", PG_ICONS.copy, (e) => pgCopy(absUrl, e.currentTarget)));
+        row.appendChild(pill);
+      }
+
       messagesStream.appendChild(row);
     }
 
@@ -3743,7 +4297,6 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       const userDisplayPrompt = text || (attachedSnapshot ? `Please analyze this file: ${attachedSnapshot.name}` : "");
 
       // Append user bubble to UI with attachment badge
-      appendRenderedBubble("user", userDisplayPrompt, attachedSnapshot);
       conversation.push({
         role: "user",
         content: userDisplayPrompt,
@@ -3753,6 +4306,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
           icon: attachedSnapshot.icon
         } : null
       });
+      rerenderConversation();
 
       // Clear input and attachment preview
       chatInput.value = "";
@@ -3897,14 +4451,14 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
         }
         renderStreamedContent(contentEl, fullResponse, false);
         chatScroll.scrollTop = chatScroll.scrollHeight;
-        conversation.push({ role: "assistant", content: fullResponse });
+        const totalDuration = ((performance.now() - startTime) / 1000).toFixed(2);
+        const tokPerSec = tokenCount > 0 ? (tokenCount / Math.max(totalDuration, 0.1)).toFixed(1) : 0;
+        const metaStr = `⚡ ${totalDuration}s • ${tokPerSec} tok/s • Somi A100`;
+        metaEl.textContent = metaStr;
+        conversation.push({ role: "assistant", content: fullResponse, meta: metaStr });
 
         sess.messages = conversation;
         saveSessions(sessions);
-
-        const totalDuration = ((performance.now() - startTime) / 1000).toFixed(2);
-        const tokPerSec = tokenCount > 0 ? (tokenCount / Math.max(totalDuration, 0.1)).toFixed(1) : 0;
-        metaEl.textContent = `⚡ ${totalDuration}s • ${tokPerSec} tok/s • Somi A100`;
 
       } catch (err) {
         if (err.name === 'AbortError') {
@@ -3925,6 +4479,8 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
         isGenerating = false;
         setButtonState(false);
         abortController = null;
+        rerenderConversation();
+        chatScroll.scrollTop = chatScroll.scrollHeight;
         chatInput.focus();
       }
     }

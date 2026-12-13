@@ -20,10 +20,12 @@ def is_cache_enabled() -> bool:
     return os.getenv("CACHE_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 
 
-def build_strict_cache_key(route: str, full_prompt: str, web_hash: str = "") -> str:
-    """Issue 5: Hash entire normalized prompt + route + web context, never just prefix."""
+def build_strict_cache_key(
+    route: str, full_prompt: str, web_hash: str = "", doc_hash: str = ""
+) -> str:
+    """Issue 5 + Doc Fix: Hash route + entire normalized prompt + web_hash + doc_hash."""
     norm = re.sub(r"\s+", " ", (full_prompt or "").strip().lower())
-    raw = f"{route}||{norm}||{web_hash}"
+    raw = f"{route} || {norm} || web_hash={web_hash} || doc_hash={doc_hash}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

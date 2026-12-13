@@ -18,13 +18,14 @@ GREETING_WORDS = {
 }
 
 IDENTITY_KEYWORDS = [
-    "naam", "tum kaun", "kaun ho", "who are you", "your name", "tumhara naam", 
-    "apna naam", "what is your name", "somi kaun ho", "tum kaun", "introduce yourself"
+    "tum kaun", "kaun ho", "who are you", "your name", "tumhara naam",
+    "apna naam", "what is your name", "somi kaun", "introduce yourself"
 ]
 
 CODING_KEYWORDS = [
     "code", "python", "javascript", "typescript", "java", "c++", "rust",
     "function", "class", "def ", "class ", "async", "await", "import",
+    "print(", "calculator", "biodata", "password generator", "program",
     "bug", "error", "error de raha", "fix karo", "traceback", "exception",
     "api", "json", "endpoint", "route", "middleware", "component",
     "html", "css", "sql", "database", "query", "regex", "algorithm",
@@ -96,22 +97,21 @@ def is_greeting(msg: str) -> bool:
     return False
 
 
-def identify_message(msg: str, has_file: bool = False, file_type: Optional[str] = None) -> RouteResult:
+def identify_message(
+    msg: str,
+    has_file: bool = False,
+    file_type: Optional[str] = None,
+    has_doc: bool = False,
+) -> RouteResult:
     """
     Classifies the prompt into:
     'greeting' | 'identity' | 'heavy' | 'coding' | 'logic' | 'normal' | 'vision' | 'audio'
+    HARD RULE: Never return greeting or identity fallback when coding keywords or doc context match.
     """
     m = (msg or "").strip().lower()
+    raw = msg or ""
 
-    # 1. Greeting Check
-    if m in GREETING_WORDS or is_greeting(m):
-        return RouteResult("greeting")
-
-    # 2. Identity Check (Momi/Identity fix)
-    if any(w in m for w in IDENTITY_KEYWORDS):
-        return RouteResult("identity")
-
-    # 3. File type check if attached
+    # 1. File type check if explicitly attached audio/vision
     if file_type:
         ft = file_type.strip().lower()
         if ft in ("image", "png", "jpg", "jpeg", "webp", "gif") or any(ext in ft for ext in ["png", "jpg", "jpeg", "image"]):
@@ -119,19 +119,33 @@ def identify_message(msg: str, has_file: bool = False, file_type: Optional[str] 
         if ft in ("audio", "mp3", "wav", "m4a", "ogg", "flac") or any(ext in ft for ext in ["mp3", "wav", "audio", "voice"]):
             return RouteResult("audio")
 
-    # 4. Heavy Check (>500 words or >100 lines)
+    # 2. Coding Check BEFORE greeting/identity so "hello world python" or "calculator banao" never hits greeting
+    if any(w in m for w in CODING_KEYWORDS) or "```" in raw or bool(re.search(r"\b(?:banao|likho|code do)\b", m) and any(k in m for k in ("app", "page", "button", "script", "form", "logo", "game", "bot"))):
+        return RouteResult("coding")
+
+    # 3. Doc context active -> skip greeting/identity and route to normal/logic
+    if has_doc or has_file:
+        if any(w in m for w in LOGICAL_KEYWORDS):
+            return RouteResult("logic")
+        return RouteResult("normal")
+
+    # 4. Greeting Check (pure greeting only)
+    if m in GREETING_WORDS or is_greeting(m):
+        return RouteResult("greeting")
+
+    # 5. Identity Check (explicit self-identity question only, not "file ka naam")
+    if any(w in m for w in IDENTITY_KEYWORDS):
+        return RouteResult("identity")
+
+    # 6. Heavy Check (>500 words or >100 lines, only without attached doc)
     if len(m.split()) > 500 or m.count("\n") > 100:
         return RouteResult("heavy")
 
-    # 5. Coding Check
-    if any(w in m for w in CODING_KEYWORDS) or "```" in msg:
-        return RouteResult("coding")
-
-    # 6. Logic Check
+    # 7. Logic Check
     if any(w in m for w in LOGICAL_KEYWORDS):
         return RouteResult("logic")
 
-    # 7. Default Normal
+    # 8. Default Normal
     return RouteResult("normal")
 
 

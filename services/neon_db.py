@@ -57,6 +57,16 @@ def init_db() -> bool:
         rating TEXT CHECK (rating IN ('good','bad')),
         prompt_text TEXT,
         response_text TEXT,
+        reason TEXT DEFAULT '',
+        created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    ALTER TABLE feedback ADD COLUMN IF NOT EXISTS reason TEXT DEFAULT '';
+    CREATE TABLE IF NOT EXISTS shared_notes (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        title TEXT,
+        prompt_text TEXT,
+        response_text TEXT,
         created_at TIMESTAMPTZ DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS sessions (
@@ -134,8 +144,9 @@ def save_feedback(
     rating: str,
     prompt_text: str,
     response_text: str,
+    reason: str = "",
 ) -> bool:
-    """Persist good/bad rating in Neon feedback table."""
+    """Persist good/bad rating and optional user correction reason in Neon feedback table."""
     if rating not in ("good", "bad"):
         return False
     conn = get_conn()
@@ -145,13 +156,14 @@ def save_feedback(
         cur = conn.cursor()
         mid = int(message_id) if isinstance(message_id, int) or (isinstance(message_id, str) and message_id.isdigit()) else None
         cur.execute(
-            "INSERT INTO feedback (session_id, message_id, rating, prompt_text, response_text) VALUES (%s,%s,%s,%s,%s)",
+            "INSERT INTO feedback (session_id, message_id, rating, prompt_text, response_text, reason) VALUES (%s,%s,%s,%s,%s,%s)",
             (
                 (session_id or "default")[:120],
                 mid,
                 rating,
                 (prompt_text or "")[:2000],
                 (response_text or "")[:5000],
+                (reason or "")[:500],
             ),
         )
         conn.commit()
@@ -166,6 +178,50 @@ def save_feedback(
         except Exception:
             pass
         return False
+
+
+def save_note(note_id: str, title: str, prompt_text: str, response_text: str, session_id: str = "default") -> bool:
+    """Persist shared/exported note in Neon shared_notes table when configured."""
+    conn = get_conn()
+    if not conn:
+        return False
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO shared_notes (id, session_id, title, prompt_text, response_text) VALUES (%s,%s,%s,%s,%s) "
+            "ON CONFLICT (id) DO NOTHING",
+            (note_id[:64], (session_id or "default")[:120], (title or "")[:200], (prompt_text or "")[:5000], (response_text or "")[:50000]),
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+        return True
+    except Exception as e:
+        print(f"[Neon] note save fail: {e}")
+        try:
+            conn.rollback()
+            conn.close()
+        except Exception:
+            pass
+        return False
+
+
+def get_note(note_id: str):
+    """Fetch a shared note by ID from Neon shared_notes."""
+    conn = get_conn()
+    if not conn:
+        return None
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT id, session_id, title, prompt_text, response_text, created_at FROM shared_notes WHERE id=%s", (note_id[:64],))
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        if not row:
+            return None
+        return dict(row)
+    except Exception:
+        return None
 
 
 def get_history(session_id: str, limit: int = 4) -> list:

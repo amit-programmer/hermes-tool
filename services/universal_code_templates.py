@@ -166,3 +166,74 @@ def get_universal_coding_system_prompt(
     lang = detect_target_language(prompt=prompt, filepath=filepath, lang_hint=lang_hint)
     entry = LANGUAGE_TEMPLATES.get(lang, LANGUAGE_TEMPLATES["universal"])
     return entry["system_header"]
+
+
+def get_template(lang: str, user_prompt: str = "") -> str:
+    """Fallback clean starter template when model leaks greeting or invalid short output."""
+    low_lang = (lang or "python").lower()
+    p = (user_prompt or "").lower()
+
+    if "html" in low_lang:
+        return (
+            "// File: index.html\n```html\n<!doctype html>\n<html lang=\"en\">\n<head>\n"
+            "  <meta charset=\"utf-8\" />\n  <title>App</title>\n"
+            "  <style>body{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px}</style>\n"
+            "</head>\n<body>\n  <h1>Task App</h1>\n"
+            "  <input id=\"item\" placeholder=\"Enter text\" />\n  <button id=\"addBtn\">Add</button>\n  <ul id=\"list\"></ul>\n"
+            "  <script>\n"
+            "    document.getElementById('addBtn').onclick = () => {\n"
+            "      const val = document.getElementById('item').value.trim();\n"
+            "      if (!val) return;\n"
+            "      const li = document.createElement('li');\n"
+            "      li.textContent = val;\n"
+            "      document.getElementById('list').appendChild(li);\n"
+            "      document.getElementById('item').value = '';\n"
+            "    };\n"
+            "  </script>\n</body>\n</html>\n```"
+        )
+
+    if "javascript" in low_lang:
+        return (
+            "// File: app.js\n```javascript\nimport express from 'express';\n\n"
+            "const app = express();\napp.use(express.json());\n\n"
+            "app.get('/', (_req, res) => res.json({ ok: true }));\n\n"
+            "app.listen(3000, () => console.log('Server running on 3000'));\n```"
+        )
+
+    if "java" in low_lang:
+        return (
+            "// File: Main.java\n```java\npublic class Main {\n"
+            "    public static void main(String[] args) {\n"
+            "        System.out.println(\"Hello from Somi Java template\");\n"
+            "    }\n}\n```"
+        )
+
+    if "go" in low_lang:
+        return (
+            "// File: main.go\n```go\npackage main\n\nimport \"fmt\"\n\n"
+            "func main() {\n\tfmt.Println(\"Hello from Somi Go template\")\n}\n```"
+        )
+
+    if "php" in low_lang:
+        return "<?php\n// File: index.php\necho 'Hello from Somi PHP template';\n"
+
+    # Python templates (calculator / password / hello / general)
+    if "calculator" in p:
+        return (
+            "# File: app.py\n```python\ndef calculate(a: float, op: str, b: float) -> float:\n"
+            "    ops = {'+': a + b, '-': a - b, '*': a * b, '/': a / b if b != 0 else float('nan')}\n"
+            "    return ops[op]\n\nif __name__ == '__main__':\n"
+            "    print(calculate(10, '+', 5))\n```"
+        )
+    if "password" in p:
+        return (
+            "# File: app.py\n```python\nimport secrets\nimport string\n\n"
+            "def generate_password(length: int = 12) -> str:\n"
+            "    chars = string.ascii_letters + string.digits + '!@#$%^&*'\n"
+            "    return ''.join(secrets.choice(chars) for _ in range(length))\n\n"
+            "if __name__ == '__main__':\n    print(generate_password(12))\n```"
+        )
+    return (
+        "# File: app.py\n```python\ndef main() -> None:\n"
+        "    print('Hello World')\n\nif __name__ == '__main__':\n    main()\n```"
+    )
