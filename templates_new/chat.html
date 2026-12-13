@@ -317,7 +317,9 @@
     }
 
     function detectBadgeFilename(text) {
-      const m1 = text.match(/^(?:\/\/|#|<!--)\s*File:\s*([^\s>]+)/m);
+      const m0 = text.match(/\*\*File:\*\*\s*`([^`]+)`/i);
+      if (m0) return m0[1].trim();
+      const m1 = text.match(/^(?:\/\/|#|<!--|--)?\s*File:\s*([^\s>`*]+)/m);
       if (m1) return m1[1].trim();
       if (/from\s+['"]express['"]|require\(['"]express['"]\)|mongoose\.connect|app\.listen\(/i.test(text)) return "app.js";
       if (/FastAPI\(|from\s+fastapi/i.test(text)) return "main.py";
@@ -459,7 +461,7 @@
           panel.append(ta, row);
           wrap.appendChild(panel);
         } else if (item.role === "assistant" && looksLikeCode(item.content)) {
-          const fname = detectBadgeFilename(item.content) || "app.js";
+          const fname = detectBadgeFilename(item.content) || (/const\s|=>|console\.log|express|import\s+.*from/.test(item.content) ? "app.js" : "app.py");
           const codeBody = stripOuterFence(item.content);
           const box = document.createElement("div");
           box.className = "code-box";

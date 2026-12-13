@@ -131,6 +131,11 @@ from services.dual_model_manager_safe import (
 from services.big_code_engine import is_big_code_request, run_big_code_workflow
 from services.feedback_store import get_counts, get_session_guidance, save_feedback
 from services.notes_store import create_shared_note, get_shared_note, render_note_html
+from services.prompt_v3 import (
+    detect_language as detect_lang_v3,
+    expected_filename as expected_fn_v3,
+    format_code_with_filename,
+)
 from services.share_store import create_share, get_share
 import html as html_lib
 from services.fix_all_issues import format_history_for_route, is_cache_enabled
@@ -767,6 +772,8 @@ async def handle_chat(
                 pass
 
         ans = sanitize_assistant_output(ans)
+        if ans and ("```" in ans or want == "coding") and "**File:**" not in ans and not is_big_code_request(msg):
+            ans = format_code_with_filename(ans, msg)
         if cache_allowed and ans:
             cache_manager.set(scoped_msg, ans)
 
@@ -939,7 +946,8 @@ async def chat_completions(req: ChatCompletionRequest):
                     if want_peek == "nontech":
                         full_text = clean_nontech_output(raw_joined)
                     else:
-                        full_text = clean_coding_output(raw_joined, detect_filename(clean_last_msg))
+                        fn_v3 = expected_fn_v3(clean_last_msg, detect_lang_v3(clean_last_msg))
+                        full_text = format_code_with_filename(clean_coding_output(raw_joined, fn_v3), clean_last_msg)
                     if full_text:
                         if is_cache_enabled() and not live_peek and not has_doc:
                             cache_manager.set(scoped_peek, full_text)
@@ -3864,6 +3872,8 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
     const renderer = new marked.Renderer();
     renderer.code = function(code, language) {
       const validLang = language || 'plaintext';
+      const fm = (code || "").match(/^(?:\/\/|#|<!--|--)\s*File:\s*([^\s>]+)/m);
+      const fileLabel = fm ? `File: ${escapeHtml(fm[1])} &bull; ` : "";
       const highlighted = (language && hljs.getLanguage(language))
         ? hljs.highlight(code, { language }).value
         : hljs.highlightAuto(code).value;
@@ -3871,7 +3881,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       return `
         <div class="code-wrapper">
           <div class="code-header">
-            <span>${validLang.toUpperCase()}</span>
+            <span>${fileLabel}${validLang.toUpperCase()}</span>
             <button class="copy-code-btn" onclick="copyCodeSnippet('${id}')">📋 Copy</button>
           </div>
           <pre><code id="${id}" class="hljs ${validLang}">${highlighted}</code></pre>

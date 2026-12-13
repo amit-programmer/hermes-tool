@@ -100,3 +100,75 @@ def is_bad_coding_output(text: str, lang: str = "Python") -> bool:
     if len(raw) < 80 and "def " not in raw and "import " not in raw and "<" not in raw and "function" not in raw:
         return True
     return False
+
+
+def filename_comment_line(fname: str) -> str:
+    """Return single-line File comment appropriate for fname extension."""
+    low = (fname or "").lower()
+    if low.endswith((".py", ".sh", ".yaml", ".yml")):
+        return f"# File: {fname}"
+    if low.endswith(".html"):
+        return f"<!-- File: {fname} -->"
+    if low.endswith(".sql"):
+        return f"-- File: {fname}"
+    return f"// File: {fname}"
+
+
+def _fence_lang_for_file(fname: str, fallback_lang: str = "python") -> str:
+    ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+    ext_map = {
+        "py": "python",
+        "js": "javascript",
+        "jsx": "jsx",
+        "ts": "typescript",
+        "tsx": "tsx",
+        "html": "html",
+        "css": "css",
+        "java": "java",
+        "go": "go",
+        "php": "php",
+        "sql": "sql",
+    }
+    return ext_map.get(ext, (fallback_lang or "python").lower().split("+")[0])
+
+
+def format_code_with_filename(text: str, user_prompt: str = "", lang: str = "") -> str:
+    """Ensure every coding answer clearly shows `**File:** \\`<fname>\\`` and a fenced code block."""
+    raw = (text or "").strip()
+    if not raw:
+        return raw
+
+    det_lang = lang or detect_language(user_prompt, raw)
+    explicit_md = re.search(r"\*\*File:\*\*\s*`([^`]+)`", raw, re.I)
+    explicit_cmt = re.search(r"^(?:\/\/|#|<!--|--)?\s*File:\s*([^\s>`*\n]+)", raw, re.M | re.I)
+    fname = (
+        (explicit_md.group(1).strip() if explicit_md else None)
+        or (explicit_cmt.group(1).strip() if explicit_cmt else None)
+        or expected_filename(user_prompt, det_lang)
+    )
+    fence_lang = _fence_lang_for_file(fname, det_lang)
+    cmt = filename_comment_line(fname)
+
+    m_fence = re.search(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", raw, re.DOTALL)
+    trailing = ""
+    if m_fence:
+        body = m_fence.group(2).strip()
+        fence_lang = m_fence.group(1).strip() or fence_lang
+        after = raw[m_fence.end():].strip()
+        if after and len(after) <= 400:
+            trailing = f"\n\n{after}"
+    else:
+        lines = raw.splitlines()
+        cleaned_lines = []
+        for idx, ln in enumerate(lines):
+            if idx == 0 and re.match(r"^(?:\*\*File:\*\*|(?:\/\/|#|<!--|--)?\s*File:)", ln.strip(), re.I):
+                continue
+            cleaned_lines.append(ln)
+        body = "\n".join(cleaned_lines).strip()
+
+    body_lines = body.splitlines()
+    if body_lines and re.match(r"^(?:\/\/|#|<!--|--)?\s*File:", body_lines[0].strip(), re.I):
+        body_lines = body_lines[1:]
+    clean_body = "\n".join(body_lines).strip()
+    code_inner = f"{cmt}\n{clean_body}".strip() if clean_body else cmt
+    return f"**File:** `{fname}`\n```{fence_lang}\n{code_inner}\n```{trailing}"

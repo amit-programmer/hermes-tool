@@ -48,6 +48,8 @@ from services.prompt_v3 import (
     build_granite_prompt_v3,
     detect_language as detect_lang_v3,
     expected_filename as expected_fn_v3,
+    filename_comment_line,
+    format_code_with_filename,
     is_bad_coding_output,
 )
 from services.universal_code_templates import get_template
@@ -499,8 +501,12 @@ class DualModelManagerSafe:
                 llm = await asyncio.to_thread(self._load_sync, want_norm)
                 if want_norm == "coding":
                     detected_lang = detect_lang_v3(prompt)
+                    stream_fname = expected_fn_v3(prompt, detected_lang)
+                    stream_fence = detected_lang.lower().split("+")[0]
                     full_prompt = build_granite_prompt_v3(prompt, detected_lang, doc_text=doc_text)
                 else:
+                    stream_fname = ""
+                    stream_fence = ""
                     full_prompt = build_prompt(
                         prompt,
                         want=want_norm,
@@ -509,9 +515,18 @@ class DualModelManagerSafe:
                         history=hist_list,
                     )
                 acc = []
+                header_sent = False
                 async for tok in self._stream_prompt_tokens(
                     llm, full_prompt, want_norm, eff_tokens
                 ):
+                    if want_norm == "coding" and not header_sent:
+                        header_sent = True
+                        if "File:" not in tok:
+                            prefix = f"**File:** `{stream_fname}`\n"
+                            if "```" not in tok:
+                                prefix += f"```{stream_fence}\n{filename_comment_line(stream_fname)}\n"
+                            acc.append(prefix)
+                            yield prefix
                     acc.append(tok)
                     yield tok
 
@@ -526,10 +541,14 @@ class DualModelManagerSafe:
                         )
                         cont_prompt = build_continue_prompt(partial)
                         yield "\n"
+                        acc.append("\n")
                         async for cont_tok in self._stream_prompt_tokens(
                             llm, cont_prompt, "coding", 350
                         ):
+                            acc.append(cont_tok)
                             yield cont_tok
+                    if want_norm == "coding" and "".join(acc).count("```") % 2 == 1:
+                        yield "\n```"
                     elif want_norm == "nontech":
                         raw_no_tok = _SPECIAL.sub("", clean_special_leaks(partial)).strip()
                         if is_truncated_v2(raw_no_tok, "nontech"):
@@ -646,6 +665,9 @@ class DualModelManagerSafe:
                 if not raw_prompt_override and is_bad_coding_output(out, detected_lang):
                     logger.warning(f"[CodingGuard] Bad/greeting output detected for lang={detected_lang}; returning verified template.")
                     out = get_template(detected_lang, prompt)
+
+                if not raw_prompt_override:
+                    out = format_code_with_filename(out, prompt, detected_lang)
 
                 return out
             finally:

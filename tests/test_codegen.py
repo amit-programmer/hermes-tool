@@ -693,6 +693,13 @@ def test_notes_and_feedback_learning():
             assert ".msg-wrap:hover .actions" in chat_v2_html and ".act-btn.icon-only" in chat_v2_html and "idx === lastAsstIdx" in chat_v2_html
             assert ".msg-row:hover .msg-actions" in app_py_txt and ".msg-act-btn.icon-only" in app_py_txt and "isLastAsst" in app_py_txt
             assert "SVG_ICONS" in js_icons and "aria-label" in js_icons and "somi-reset-btn" in js_icons and 'copyBtn.innerText = "Copy"' not in js_icons
+
+            # 5. Every coding answer wraps cleanly with **File:** + fenced code + file comment
+            from services.prompt_v3 import format_code_with_filename
+            fmt_py = format_code_with_filename("def greet():\n    print('hi')", "Python greet function")
+            assert "**File:** `app.py`" in fmt_py and "```python" in fmt_py and "# File: app.py" in fmt_py
+            fmt_js = format_code_with_filename("```javascript\napp.get('/', (req,res)=>res.send('ok'));\n```", "Express server")
+            assert "**File:** `app.js`" in fmt_js and "// File: app.js" in fmt_js
     finally:
         fb_store._FILE = orig_fb
         notes_store._NOTES_FILE = orig_notes
