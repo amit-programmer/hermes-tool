@@ -49,13 +49,14 @@ def test_fast_config():
     assert FAST_SETTINGS['single_model'] == 'coding'
     assert FAST_SETTINGS['cpu_only'] is True
     assert FAST_SETTINGS['n_ctx'] == 2048
-    assert FAST_SETTINGS['n_batch'] == 128
+    assert FAST_SETTINGS['n_batch'] == 256
     assert FAST_SETTINGS['n_threads'] == 2
-    assert FAST_SETTINGS['max_tokens_chat'] == 256
-    assert FAST_SETTINGS['max_tokens_code'] == 512
+    assert FAST_SETTINGS['n_threads_batch'] == 4
+    assert FAST_SETTINGS['max_tokens_chat'] == 300
+    assert FAST_SETTINGS['max_tokens_code'] == 800
     assert FAST_SETTINGS['temperature'] == 0.1
     assert FAST_SETTINGS['history_limit'] == 2
-    assert FAST_SETTINGS['doc_max_chars'] == 1200
+    assert FAST_SETTINGS['doc_max_chars'] == 8000
     assert should_swap('coding', 'normal') is False
     assert should_swap('coding', 'logic') is False
     assert should_swap('normal', 'normal') is False
@@ -171,8 +172,11 @@ def test_safe_dual_manager_139_fix():
 
         # Verify CPU-safe load params
         assert init_kwargs[0]["n_ctx"] == 2048
-        assert init_kwargs[0]["n_batch"] == 128
+        assert init_kwargs[0]["n_batch"] == 256
         assert init_kwargs[0]["n_threads"] == 2
+        assert init_kwargs[0]["n_threads_batch"] == 4
+        assert init_kwargs[0]["use_mmap"] is True
+        assert init_kwargs[0]["use_mlock"] is False
 
         # Stream while another generate_safe runs -> still serialized, swaps safely with close()
         async def _collect_stream():
@@ -577,8 +581,8 @@ def test_5_pipeline_fixes():
     assert is_bad_coding_output("Main Somi hu! Batao kya banana hai", "Python") is True
     assert is_bad_coding_output("File: main.py\n```python\ndef greet():\n    print('Hello World')\ngreet()\n```", "Python") is False
 
-    # Cause 3: Token floors + continue dedup + doc_hash cache key
-    assert NONTECH_MAX_TOKENS >= 900 and CODING_MAX_TOKENS >= 1200
+    # P1 Token caps: 300 non-tech, 800 coding
+    assert NONTECH_MAX_TOKENS == 300 and CODING_MAX_TOKENS == 800
     deduped = continue_without_repeat(
         "1. Red Fort ek historic monument hai\n2. India Gate",
         "1. Red Fort ek historic monument hai\n3. Qutub Minar Delhi me hai."
@@ -704,6 +708,61 @@ def test_notes_and_feedback_learning():
         fb_store._FILE = orig_fb
         notes_store._NOTES_FILE = orig_notes
 
+def test_p0_to_p3_fixes():
+    import os
+    import shutil
+    from pathlib import Path
+    import services.web_both as wb
+    import services.neon_db as neon_db
+    from services.doc_context import get_doc_context_typed
+    from services.fix_all_v2 import NONTECH_SYSTEM, get_cache_key
+    from services.fix_all_issues import dedup_repeated_lines, has_repeated_line, should_continue_nontech
+    from services.dual_model_manager_safe import CODING_MAX_TOKENS, CODING_REPEAT_PENALTY, NONTECH_MAX_TOKENS, NONTECH_REPEAT_PENALTY
+    from session_memory import session_memory_store
+
+    # P0: Tight web gate + day/week freshness windows
+    assert wb.needs_fresh_web("Mobile reels viral hone ke tips batao") is False
+    assert wb.needs_fresh_web("Aaj dost ko ek pyaara message likho") is False
+    assert wb.needs_fresh_web("Interview prep tips do") is False
+    assert wb.needs_fresh_web("aaj gold price kya hai?") is True
+    assert wb.needs_fresh_web("iPhone 16 price in India") is True
+    assert wb._choose_fresh_days("iPhone 16 price") == 7
+    assert wb._choose_fresh_days("today Delhi weather") == 1
+
+    # P0: Image vs PDF isolation + small PDF full-text preservation + category cache separation
+    sess_iso = session_memory_store.get_or_create("sess_p0_iso")
+    try:
+        small_pdf = "\n".join(f"{i}. Item {i} unique PDF entry" for i in range(1, 21))
+        sess_iso.pin_document("notes.pdf", small_pdf, "small pdf")
+        doc_t, _, cat_doc = get_doc_context_typed("sess_p0_iso", "pdf me item 18 kya hai?")
+        assert cat_doc == "doc" and "Item 18" in doc_t and "Item 1" in doc_t
+
+        sess_iso.pin_document("dsa.png", "IMAGE ANALYSIS\n- OCR Text: DSA\n- Background: black", "image")
+        img_t, _, cat_img = get_doc_context_typed("sess_p0_iso", "Is image me kya likha hai?")
+        assert cat_img == "image" and "DSA" in img_t and "unique PDF entry" not in img_t
+    finally:
+        shutil.rmtree(Path("./pinned_docs/sess_p0_iso"), ignore_errors=True)
+
+    assert get_cache_key("nontech", "hi", 300, doc_hash="h1", category="chat") != get_cache_key("nontech", "hi", 300, doc_hash="h1", category="image")
+
+    # P1: Token caps (300/800), coding repeat_penalty=1.05, repeat detector & smart continue, prompt rules
+    assert NONTECH_MAX_TOKENS == 300 and CODING_MAX_TOKENS == 800
+    assert CODING_REPEAT_PENALTY == 1.05 and NONTECH_REPEAT_PENALTY == 1.15
+    rep_sample = "11. Visit Connaught Place in evening.\n12. Visit Connaught Place in evening."
+    assert has_repeated_line(rep_sample) is True
+    assert should_continue_nontech(rep_sample) is False
+    assert dedup_repeated_lines(rep_sample).count("Connaught Place") == 1
+    assert "candidate" in NONTECH_SYSTEM.lower() and "repeat" in NONTECH_SYSTEM.lower()
+
+    # P2: Neon docs fallback when DATABASE_URL unset
+    prev_db = os.environ.pop("DATABASE_URL", None)
+    try:
+        assert neon_db.save_doc("s1", "h1", "a.pdf", "text", "doc") is False
+        assert neon_db.get_docs_for_session("s1") == []
+    finally:
+        if prev_db is not None:
+            os.environ["DATABASE_URL"] = prev_db
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -727,4 +786,5 @@ if __name__ == '__main__':
     test_16_fixes_and_neon_db()
     test_5_pipeline_fixes()
     test_notes_and_feedback_learning()
+    test_p0_to_p3_fixes()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

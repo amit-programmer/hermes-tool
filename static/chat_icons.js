@@ -17,8 +17,14 @@
 
   function getSessionId() {
     let s = localStorage.getItem("somi_session");
-    if (!s) {
-      s = "sess_" + Date.now();
+    if (!s || !/^sess_[0-9a-f-]{32,}$/i.test(s)) {
+      const uid = (window.crypto && typeof crypto.randomUUID === "function")
+        ? crypto.randomUUID()
+        : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+            const r = (Math.random() * 16) | 0;
+            return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+          });
+      s = "sess_" + uid;
       localStorage.setItem("somi_session", s);
     }
     return s;

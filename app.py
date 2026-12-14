@@ -60,7 +60,7 @@ except Exception:
     HAS_LLAMA_CPP = False
 import io
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Header
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, UploadFile, File, Form, Header
 from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -153,12 +153,15 @@ from services.neon_db import (
     init_db as neon_init_db,
     prune_old_sessions as neon_prune_sessions,
     save_chat as neon_save_chat,
+    save_doc as neon_save_doc,
     save_feedback as neon_save_feedback,
     search_old_chats as neon_search_chats,
 )
 from services.doc_context import (
     extract_pdf_projects,
     get_doc_context,
+    get_doc_context_typed,
+    is_image_doc,
     split_attached_message,
 )
 from services.image_analyzer import analyze_image
@@ -518,10 +521,18 @@ async def list_models():
     }
 
 async def _run_warmup():
-    """Shared handler to load active model and run 1-token KV/CPU warmup (V4)."""
+    """Shared handler to load active model and run 1-token KV/CPU warmup when idle."""
     start = time.time()
     try:
         warm_type = dual_manager.current_type or "coding"
+        if dual_manager.is_busy or request_queue.qsize() > 0:
+            return {
+                "status": "busy_skipped",
+                "active_model_type": warm_type,
+                "n_ctx": 2048,
+                "n_batch": 256,
+                "message": "Skipped warmup because user request is currently active.",
+            }
         await dual_manager.warm(warm_type)
         latency = (time.time() - start) * 1000.0
         return {
@@ -530,9 +541,9 @@ async def _run_warmup():
             "model": "SanctumAI/granite-3b-code-instruct-GGUF" if warm_type == "coding" else "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
             "active_model_type": warm_type,
             "n_ctx": 2048,
-            "n_batch": 128,
+            "n_batch": 256,
             "backend": "Dual-Model V4 Warm Pool (CPU)",
-            "message": f"Model '{warm_type}' (n_ctx=2048, n_batch=128) is loaded and KV-warmed."
+            "message": f"Model '{warm_type}' (n_ctx=2048, n_batch=256) is loaded and KV-warmed."
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
@@ -585,9 +596,12 @@ async def handle_chat(
     if not msg:
         msg = raw_msg
 
-    # Resolve doc_text + doc_hash BEFORE routing so coding/doc asks NEVER hit greeting fallback
-    doc_text, doc_hash = get_doc_context(session_id, msg, fallback_doc_text=inline_doc or doc_text)
+    # Resolve doc_text + doc_hash + category (chat/doc/image) BEFORE routing; image NEVER mixes old PDFs
+    doc_text, doc_hash, cache_cat = get_doc_context_typed(
+        session_id, msg, fallback_doc_text=inline_doc or doc_text
+    )
     has_doc = bool(doc_text)
+    is_img_ctx = cache_cat == "image"
     route = identify_message(msg, has_doc=has_doc)
     want = "coding" if is_coding(msg) else "nontech"
     skip_greeting = (want == "coding") or has_doc
@@ -609,8 +623,8 @@ async def handle_chat(
     if route == "identity" and not skip_greeting:
         return "Main Somi hu. Tumhari coding aur AI assistant. Batao aaj kya banana hai?"
 
-    # 2B. Deterministic PDF project shortcut (100% accurate count & numbered lookup without hallucination)
-    if has_doc and ("pdf" in doc_text.lower() or "1." in doc_text):
+    # 2B. Deterministic PDF project shortcut (only for non-image PDFs)
+    if has_doc and not is_img_ctx and ("pdf" in doc_text.lower() or "1." in doc_text):
         p_low = msg.lower()
         projects = extract_pdf_projects(doc_text)
         if projects:
@@ -628,7 +642,7 @@ async def handle_chat(
                 if voice_hits:
                     return "Voice wala feature / project PDF me:\n" + "\n".join(f"- {v}" for v in voice_hits)
 
-    # 3. Dual Router + Full-Prompt Cache (respects CACHE_ENABLED; retry, live_web & doc_text bypass cache)
+    # 3. Dual Router + Category-Isolated Full-Prompt Cache (chat/doc/image separated + doc_hash included)
     reason_txt = (feedback_reason or "").strip()
     if not reason_txt and session_id:
         pending_corr = get_session_correction(session_id)
@@ -649,9 +663,11 @@ async def handle_chat(
         g_block = "USER STYLE & FEEDBACK RULES:\n" + "\n".join(guidance_lines)
         gen_doc_base = f"{doc_text}\n\n{g_block}".strip() if doc_text else g_block
 
-    live_web = (want == "nontech") and needs_fresh_web(msg)
-    effective_max = resolve_max_tokens_v2(want, msg)
-    scoped_msg = get_cache_key(want, msg, effective_max, doc_hash=doc_hash)
+    live_web = (want == "nontech") and (not has_doc) and needs_fresh_web(msg)
+    effective_max = 800 if want == "coding" else 300
+    scoped_msg = get_cache_key(
+        want, msg, effective_max, doc_hash=doc_hash, category=cache_cat
+    )
     cache_allowed = is_cache_enabled() and not retry and not live_web and not has_doc and not reason_txt
 
     if cache_allowed:
@@ -780,16 +796,19 @@ async def handle_chat(
         history_ans = (ans or "").split("\nSources")[0].strip()
         elapsed_ms = int((time.time() - t_chat_start) * 1000)
         model_label = "Granite-3B" if want == "coding" else "Qwen-1.5B"
-        await asyncio.to_thread(
-            neon_save_chat,
-            session_id or "default",
-            want,
-            msg,
-            history_ans,
-            model_label,
-            web_source_used,
-            len((ans or "").split()),
-            elapsed_ms,
+        # P2: Non-blocking DB write so Neon latency/failure never slows or breaks chat
+        asyncio.create_task(
+            asyncio.to_thread(
+                neon_save_chat,
+                session_id or "default",
+                want,
+                msg,
+                history_ans,
+                model_label,
+                web_source_used,
+                len((ans or "").split()),
+                elapsed_ms,
+            )
         )
 
         if not future.done():
@@ -805,7 +824,7 @@ async def handle_chat(
         _inflight.pop(cache_key, None)
 
 @app.post("/v1/chat/completions")
-async def chat_completions(req: ChatCompletionRequest):
+async def chat_completions(req: ChatCompletionRequest, background_tasks: BackgroundTasks):
     """
     OpenAI-compatible Chat Completion endpoint wired directly to handle_chat():
     - Streaming (SSE) and Non-Streaming supported
@@ -838,11 +857,13 @@ async def chat_completions(req: ChatCompletionRequest):
         session = session_memory_store.get_or_create(req.session_id)
         session.add_message("user", clean_last_msg)
 
-    doc_text, doc_hash = get_doc_context(req.session_id, clean_last_msg, fallback_doc_text=inline_doc)
+    doc_text, doc_hash, cache_cat = get_doc_context_typed(
+        req.session_id, clean_last_msg, fallback_doc_text=inline_doc
+    )
     has_doc = bool(doc_text)
 
     want_peek = "coding" if is_coding(clean_last_msg) else "nontech"
-    live_peek = (want_peek == "nontech") and needs_fresh_web(clean_last_msg)
+    live_peek = (want_peek == "nontech") and (not has_doc) and needs_fresh_web(clean_last_msg)
     hist_list = format_history_for_route(
         [{"role": m.role, "content": m.content.strip().split("\nSources")[0].strip()} for m in req.messages[:-1] if m.content],
         want_peek,
@@ -850,11 +871,13 @@ async def chat_completions(req: ChatCompletionRequest):
     )
     hist_turns = [f"{h['role']}:{h['content']}" for h in hist_list[-2:]]
     history_text = "\n".join(hist_turns)[-600:]
-    eff_max = resolve_max_tokens_v2(want_peek, clean_last_msg)
+    eff_max = 800 if want_peek == "coding" else 300
 
     # 1. Real-time Streaming (SSE): Instant on fast-path/cache, true token-by-token on Dual CPU
     reason_req = (req.feedback_reason or "").strip()
-    scoped_peek = get_cache_key(want_peek, clean_last_msg, eff_max, doc_hash=doc_hash)
+    scoped_peek = get_cache_key(
+        want_peek, clean_last_msg, eff_max, doc_hash=doc_hash, category=cache_cat
+    )
     is_retry = bool(req.retry) or bool(reason_req)
     if req.stream:
         route_peek = identify_message(clean_last_msg, has_doc=has_doc)
@@ -954,7 +977,7 @@ async def chat_completions(req: ChatCompletionRequest):
                         clean_hist_text = full_text.split("\nSources")[0].strip()
                         if session:
                             session.add_message("assistant", clean_hist_text)
-                        await asyncio.to_thread(
+                        background_tasks.add_task(
                             neon_save_chat,
                             req.session_id or "default",
                             want_peek,
@@ -1084,7 +1107,7 @@ async def direct_chat_endpoint(req: DirectChatRequest):
     latency_ms = (time.time() - t0) * 1000.0
 
     want_msg = "coding" if is_coding(msg) else "nontech"
-    v2_key = get_cache_key(want_msg, msg, resolve_max_tokens_v2(want_msg, msg))
+    v2_key = get_cache_key(want_msg, msg, 800 if want_msg == "coding" else 300)
     return {
         "answer": answer,
         "route": str(identify_message(msg)),
@@ -2155,17 +2178,20 @@ def extract_content_from_file(filename: str, file_bytes: bytes) -> dict:
 
 @app.post("/v1/files/extract")
 async def extract_file_endpoint(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None)
 ):
     """
     Extracts text, data tables, or visual metadata from uploaded files without Vector DB.
-    Guarded by security checks (MIME & size) and persistent disk caching.
+    Guarded by security checks (MIME & size), content-hash caching, and Neon docs persistence.
     """
     temp_path = None
     try:
         content_bytes = await file.read()
         filename = file.filename or "unknown_file"
+        content_hash = hashlib.sha256(content_bytes).hexdigest()[:16]
+        cache_name_key = f"{filename}_{content_hash}"
 
         # 1. Save to temporary file for security & chunk inspection
         import tempfile
@@ -2185,17 +2211,20 @@ async def extract_file_endpoint(
                     pass
             return JSONResponse(status_code=400, content={"success": False, "error": f"Security Block: {sec_msg}", "extracted_text": ""})
 
-        # 3. STEP 2: Cache Check
-        cached_res = get_from_cache(filename, "extract")
+        # 3. STEP 2: Content-Hash Scoped Cache Check (prevents stale collision across files with same name)
+        cached_res = get_from_cache(cache_name_key, "extract")
         if cached_res and isinstance(cached_res, dict):
             if session_id and cached_res.get("success", True):
                 sess = session_memory_store.get_or_create(session_id)
+                ext_txt = cached_res.get("extracted_text", "")
                 pinned_doc = sess.pin_document(
                     filename=cached_res.get("filename", filename),
-                    extracted_text=cached_res.get("extracted_text", ""),
+                    extracted_text=ext_txt,
                     summary=cached_res.get("summary", ""),
                     size_kb=cached_res.get("size_kb", 0.0)
                 )
+                d_type = "image" if is_image_doc(filename, ext_txt) else "doc"
+                background_tasks.add_task(neon_save_doc, session_id, content_hash, filename, ext_txt, d_type)
                 cached_res["session_id"] = session_id
                 cached_res["pinned_to_session"] = True
                 cached_res["doc_id"] = pinned_doc.doc_id
@@ -2205,22 +2234,25 @@ async def extract_file_endpoint(
         # 4. STEP 3: Multi-Format Extraction
         res = extract_content_from_file(filename, content_bytes)
 
-        # Pin extracted document to session working memory if session_id provided
+        # Pin extracted document to session working memory & Neon docs table if session_id provided
         if session_id and res.get("success", True):
             sess = session_memory_store.get_or_create(session_id)
+            ext_txt = res.get("extracted_text", "")
             pinned_doc = sess.pin_document(
                 filename=res.get("filename", filename),
-                extracted_text=res.get("extracted_text", ""),
+                extracted_text=ext_txt,
                 summary=res.get("summary", ""),
                 size_kb=res.get("size_kb", 0.0)
             )
+            d_type = "image" if is_image_doc(filename, ext_txt) else "doc"
+            background_tasks.add_task(neon_save_doc, session_id, content_hash, filename, ext_txt, d_type)
             res["session_id"] = session_id
             res["pinned_to_session"] = True
             res["doc_id"] = pinned_doc.doc_id
 
-        # 5. STEP 4: Cache the extraction
+        # 5. STEP 4: Cache the extraction scoped by content hash
         if res.get("success", True):
-            save_to_cache(filename, "extract", res)
+            save_to_cache(cache_name_key, "extract", res)
 
         return JSONResponse(status_code=200, content=res)
     except Exception as e:
@@ -3936,10 +3968,20 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       });
     }
 
+    function makeUuidSession() {
+      if (window.crypto && typeof crypto.randomUUID === "function") {
+        return "sess_" + crypto.randomUUID();
+      }
+      return "sess_" + "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+        const r = (Math.random() * 16) | 0;
+        return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+      });
+    }
+
     function startNewSession() {
       if (isGenerating && abortController) abortController.abort();
       closeSidebar();
-      currentSessionId = "sess_" + Date.now();
+      currentSessionId = makeUuidSession();
       conversation = [];
       messagesStream.innerHTML = "";
       messagesStream.style.display = "none";
@@ -4399,8 +4441,8 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
       const text = chatInput.value.trim();
       if ((!text && !currentAttachedFile) || isGenerating) return;
 
-      if (!currentSessionId) {
-        currentSessionId = "sess_" + Date.now();
+      if (!currentSessionId || !/^sess_[0-9a-f-]{32,}$/i.test(currentSessionId)) {
+        currentSessionId = makeUuidSession();
       }
 
       heroView.style.display = "none";

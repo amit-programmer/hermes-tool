@@ -69,6 +69,15 @@ def init_db() -> bool:
         response_text TEXT,
         created_at TIMESTAMPTZ DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS docs (
+        session_id TEXT NOT NULL,
+        file_hash TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        extracted_text TEXT NOT NULL,
+        doc_type TEXT DEFAULT 'doc',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        PRIMARY KEY (session_id, file_hash)
+    );
     CREATE TABLE IF NOT EXISTS sessions (
         session_id TEXT PRIMARY KEY,
         last_seen TIMESTAMPTZ DEFAULT NOW(),
@@ -222,6 +231,63 @@ def get_note(note_id: str):
         return dict(row)
     except Exception:
         return None
+
+
+def save_doc(
+    session_id: str,
+    file_hash: str,
+    filename: str,
+    extracted_text: str,
+    doc_type: str = "doc",
+) -> bool:
+    """P2: Persist uploaded PDF/image extracted text in Neon `docs` table across session expiry."""
+    conn = get_conn()
+    if not conn:
+        return False
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO docs (session_id, file_hash, filename, extracted_text, doc_type) VALUES (%s,%s,%s,%s,%s) "
+            "ON CONFLICT (session_id, file_hash) DO UPDATE SET filename=EXCLUDED.filename, extracted_text=EXCLUDED.extracted_text, doc_type=EXCLUDED.doc_type, created_at=NOW()",
+            (
+                (session_id or "default")[:120],
+                (file_hash or "")[:64],
+                (filename or "file")[:255],
+                (extracted_text or "")[:120000],
+                (doc_type or "doc")[:20],
+            ),
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+        return True
+    except Exception as e:
+        print(f"[Neon] save_doc fail: {e}")
+        try:
+            conn.rollback()
+            conn.close()
+        except Exception:
+            pass
+        return False
+
+
+def get_docs_for_session(session_id: str, limit: int = 3) -> list:
+    """P2: Restore persisted session docs from Neon when STM expires."""
+    conn = get_conn()
+    if not conn:
+        return []
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT filename, extracted_text, doc_type, file_hash FROM docs WHERE session_id=%s ORDER BY created_at ASC LIMIT %s",
+            ((session_id or "default")[:120], max(1, int(limit))),
+        )
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
 
 
 def get_history(session_id: str, limit: int = 4) -> list:

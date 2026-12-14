@@ -16,6 +16,7 @@ CODING_STOPS = [
     "<|endoftext|>",
     "\nUser:",
     "\nHuman:",
+    "\n```",
 ]
 
 

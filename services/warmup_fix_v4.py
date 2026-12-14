@@ -12,7 +12,10 @@ async def warmup_model_on_startup():
     so CPU cache + KV cache are warm before the first user prompt arrives.
     """
     try:
-        from services.dual_model_manager import dual_manager
+        from services.dual_model_manager_safe import safe_dual_manager as dual_manager
+        if dual_manager.is_busy:
+            logger.debug("[Warmup V4] Skipping startup warmup: model is busy.")
+            return None
         target = dual_manager.current_type or "coding"
         llm = await dual_manager.warm(target)
         logger.info(f"[Warmup V4] Startup warmup done for '{target}' - model is WARM in RAM.")

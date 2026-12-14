@@ -21,11 +21,16 @@ def is_cache_enabled() -> bool:
 
 
 def build_strict_cache_key(
-    route: str, full_prompt: str, web_hash: str = "", doc_hash: str = ""
+    route: str,
+    full_prompt: str,
+    web_hash: str = "",
+    doc_hash: str = "",
+    category: str = "chat",
+    model_name: str = "",
 ) -> str:
-    """Issue 5 + Doc Fix: Hash route + entire normalized prompt + web_hash + doc_hash."""
+    """Issue 5 + P0 Cache Fix: Hash category (chat/doc/image) + route + model + full normalized prompt + web_hash + doc_hash."""
     norm = re.sub(r"\s+", " ", (full_prompt or "").strip().lower())
-    raw = f"{route} || {norm} || web_hash={web_hash} || doc_hash={doc_hash}"
+    raw = f"{category} || {route} || {model_name} || {norm} || web_hash={web_hash} || doc_hash={doc_hash}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -39,13 +44,46 @@ def clean_special_leaks(output: str) -> str:
 
 
 def should_continue_nontech(output: str) -> bool:
-    """Issue 10: Continue ONLY if text stopped mid-sentence without ., ?, ! (stops duplicate sources)."""
+    """P1 Smart AutoContinue: Continue ONLY if text stopped mid-sentence without ., ?, ! and no duplicate loop."""
     txt = (output or "").strip()
     if not txt:
-        return True
+        return False
     if txt.endswith((" or", " both", " and", " or}", "In summary, both")):
         return True
-    return txt[-1] not in (".", "?", "!")
+    # Stop continuing when numbered list already contains duplicate consecutive/repeated lines
+    lines = [re.sub(r"\s+", " ", ln.strip().lower()) for ln in txt.splitlines() if len(ln.strip()) > 15]
+    if len(lines) != len(set(lines)):
+        return False
+    return txt[-1] not in (".", "?", "!", "।")
+
+
+def has_repeated_line(output: str, min_len: int = 18) -> bool:
+    """Detect if the model repeated any substantive line twice (stops 1000-token loops early)."""
+    seen = set()
+    for raw in (output or "").splitlines():
+        norm = re.sub(r"^\d+[\.\)]\s*", "", raw.strip().lower())
+        norm = re.sub(r"\s+", " ", norm)
+        if len(norm) < min_len:
+            continue
+        if norm in seen:
+            return True
+        seen.add(norm)
+    return False
+
+
+def dedup_repeated_lines(output: str, min_len: int = 18) -> str:
+    """Keep first occurrence of each substantive line and trim trailing repeat loops."""
+    seen = set()
+    out = []
+    for raw in (output or "").splitlines():
+        norm = re.sub(r"^\d+[\.\)]\s*", "", raw.strip().lower())
+        norm = re.sub(r"\s+", " ", norm)
+        if len(norm) >= min_len:
+            if norm in seen:
+                continue
+            seen.add(norm)
+        out.append(raw)
+    return "\n".join(out).strip()
 
 
 def dedup_sources(sources: list) -> list:

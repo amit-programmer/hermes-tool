@@ -289,8 +289,20 @@
     const statusText = document.getElementById("statusText");
     const toast = document.getElementById("toast");
 
-    const sessionId = localStorage.getItem("somi_session") || ("sess_" + Date.now());
-    localStorage.setItem("somi_session", sessionId);
+    function createUuidSession() {
+      if (window.crypto && typeof crypto.randomUUID === "function") {
+        return "sess_" + crypto.randomUUID();
+      }
+      return "sess_" + "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+        const r = (Math.random() * 16) | 0;
+        return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+      });
+    }
+    let sessionId = localStorage.getItem("somi_session");
+    if (!sessionId || !/^sess_[0-9a-f-]{32,}$/i.test(sessionId)) {
+      sessionId = createUuidSession();
+      localStorage.setItem("somi_session", sessionId);
+    }
     const fileInput = document.getElementById("fileInput");
     const attachBtn = document.getElementById("attachBtn");
     const attachBadge = document.getElementById("attachBadge");

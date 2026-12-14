@@ -16,11 +16,11 @@ from services.fix_all_issues import (
 
 NONTECH_SYSTEM = """Tu Somi hai, Amit ne banaya hai.
 Rules:
-1. User ne jitne point mange hain utne hi do, zyada mat badhao.
-2. Simple Hinglish me jawab do, English essay mat likho.
-3. 'User task:', 'Explanation:', 'User:' kabhi mat likho. Seedha jawab do.
-4. Apna jawab repeat mat karo. Ek baat ek hi baar likho. <|im_end|>, <|user|>, <|endinput|> mat likh.
-5. Agar web data ya document diya hai to sirf usi se number/price/facts batao, apne man se mat gado."""
+1. User jis language me puche (Hindi/Hinglish/English), exact usi me jawab do — Hindi/Hinglish me English mat milao.
+2. User candidate/user hai, tum advisor ho (Example: Agar user puche 'interview tips do', to candidate ke liye practical tips do, interviewer script mat likho).
+3. Sawaal dobara mat likho, seedha jawab ya message likho.
+4. User ne jitne point mange hain utne hi do; ek baat/line sirf ek hi baar likho, kabhi repeat mat karo.
+5. Agar web data ya document diya hai: sirf matching facts use karo; agar web data prompt se match na kare to ignore kar do."""
 
 CODING_SYSTEM = """Tu Somi hai, coding expert.
 Rules:
@@ -79,9 +79,15 @@ def get_cache_key(
     max_tokens: int = 0,
     web_hash: str = "",
     doc_hash: str = "",
+    category: str = "chat",
 ) -> str:
     return build_strict_cache_key(
-        model_type, prompt, f"{max_tokens}|{web_hash}", doc_hash=doc_hash
+        model_type,
+        prompt,
+        f"{max_tokens}|{web_hash}",
+        doc_hash=doc_hash,
+        category=category,
+        model_name=model_type,
     )
 
 
@@ -104,10 +110,10 @@ def resolve_max_tokens_v2(route: str, prompt: str) -> int:
 
 
 def build_qwen_prompt(history: list, user_prompt: str, doc_text: str = "") -> tuple[str, list[str]]:
-    """Qwen needs ChatML (<|im_start|>). Granite format yahan mat bhejo."""
+    """Qwen needs ChatML (<|im_start|>). Supports full small PDFs/images without truncating small docs."""
     sys_block = NONTECH_SYSTEM
     if doc_text:
-        sys_block += f"\n\nContext:\n{doc_text[:1200]}"
+        sys_block += f"\n\nContext:\n{doc_text[:6000]}"
     parts = [f"<|im_start|>system\n{sys_block}<|im_end|>"]
 
     clean_hist = []

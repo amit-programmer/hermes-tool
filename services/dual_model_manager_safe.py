@@ -19,7 +19,9 @@ from services.code_validator import (
 )
 from services.fix_all_issues import (
     clean_special_leaks,
+    dedup_repeated_lines,
     format_history_for_route,
+    has_repeated_line,
 )
 from services.fix_all_v2 import (
     CODING_STOPS,
@@ -54,8 +56,10 @@ from services.prompt_v3 import (
 )
 from services.universal_code_templates import get_template
 
-NONTECH_MAX_TOKENS = 900
-CODING_MAX_TOKENS = 1200
+NONTECH_MAX_TOKENS = 300
+CODING_MAX_TOKENS = 800
+CODING_REPEAT_PENALTY = 1.05
+NONTECH_REPEAT_PENALTY = 1.15
 
 logger = logging.getLogger("somi.dual")
 
@@ -297,10 +301,16 @@ class DualModelManagerSafe:
             self.current_type = None
             gc.collect()
 
-    def _load_sync(self, want: str):
+    def _load_sync(self, want: str, need_large_ctx: bool = False):
         want_norm = "coding" if want == "coding" else "nontech"
+        target_ctx = 4096 if need_large_ctx else 2048
         with self._thread_lock:
-            if self.current is not None and self.current_type == want_norm:
+            loaded_ctx = getattr(self, "_loaded_ctx", 2048)
+            if (
+                self.current is not None
+                and self.current_type == want_norm
+                and loaded_ctx >= target_ctx
+            ):
                 return self.current
 
             self._swapping = True
@@ -310,18 +320,22 @@ class DualModelManagerSafe:
                 path = self._get_path(want_norm)
                 from llama_cpp import Llama
 
-                threads = int(os.getenv("CPU_THREADS", str(CPU_THREADS)))
-                ctx_size = 4096 if want_norm == "nontech" else 2048
+                threads = int(os.getenv("CPU_THREADS", "2"))
+                threads_batch = int(os.getenv("CPU_THREADS_BATCH", "4"))
                 self.current = Llama(
                     model_path=path,
-                    n_ctx=ctx_size,
+                    n_ctx=target_ctx,
                     n_threads=threads,
-                    n_batch=128,
+                    n_threads_batch=threads_batch,
+                    n_batch=256,
+                    use_mmap=True,
+                    use_mlock=False,
                     verbose=False,
                 )
                 self.current_type = want_norm
+                self._loaded_ctx = target_ctx
                 logger.info(
-                    f"DualModel loaded safely: {want_norm} n_ctx={ctx_size} n_batch=128 threads={threads}"
+                    f"DualModel loaded safely: {want_norm} n_ctx={target_ctx} n_batch=256 threads={threads} n_threads_batch={threads_batch}"
                 )
                 return self.current
             finally:
@@ -381,15 +395,16 @@ class DualModelManagerSafe:
         history_text: str = "",
         doc_text: str = "",
     ) -> str:
-        """Qwen ChatML generation with 900 max_tokens, repeat_penalty=1.25, and deduplicated continue."""
+        """Qwen ChatML generation capped at 300 max_tokens, repeat_penalty=1.15, repeat stop & smart continue."""
         hist_list = _parse_history_lines(history=history, history_text=history_text)
-        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2("nontech", prompt), NONTECH_MAX_TOKENS)
+        eff_tokens = min(max(int(max_tokens or NONTECH_MAX_TOKENS), NONTECH_MAX_TOKENS), NONTECH_MAX_TOKENS)
         qwen_prompt, stops = build_qwen_prompt(hist_list, prompt, doc_text=doc_text)
+        need_large_ctx = len(qwen_prompt) > 6500
 
         async with self.gen_lock:
             self._active_ops += 1
             try:
-                llm = await asyncio.to_thread(self._load_sync, "nontech")
+                llm = await asyncio.to_thread(self._load_sync, "nontech", need_large_ctx)
                 raw = await asyncio.to_thread(
                     _run_raw_completion,
                     llm,
@@ -397,28 +412,28 @@ class DualModelManagerSafe:
                     "nontech",
                     eff_tokens,
                     stops,
-                    0.4,
-                    1.25,
+                    0.35,
+                    NONTECH_REPEAT_PENALTY,
                 )
                 raw_no_tok = _SPECIAL.sub("", clean_special_leaks(raw)).strip()
-                text = clean_nontech_output(raw)
-                if is_truncated_v2(raw_no_tok, "nontech"):
-                    logger.info("[AutoContinue-NonTech] Output truncated; running deduplicated continue pass...")
+                text = dedup_repeated_lines(clean_nontech_output(raw))
+                if not has_repeated_line(raw_no_tok) and is_truncated_v2(raw_no_tok, "nontech"):
+                    logger.info("[AutoContinue-NonTech] Output truncated cleanly; running 1 deduplicated continue pass...")
                     cont_prompt = build_continue_prompt_v2("nontech", text, prompt)
                     extra = await asyncio.to_thread(
                         _run_raw_completion,
                         llm,
                         cont_prompt,
                         "nontech",
-                        350,
+                        150,
                         stops,
                         0.3,
-                        1.25,
+                        NONTECH_REPEAT_PENALTY,
                     )
                     extra_clean = clean_nontech_output(extra)
                     extra_dedup = continue_without_repeat(text, extra_clean)
                     if extra_dedup:
-                        text = clean_nontech_output(f"{text}\n{extra_dedup}")
+                        text = dedup_repeated_lines(clean_nontech_output(f"{text}\n{extra_dedup}"))
                 return text
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
@@ -429,6 +444,8 @@ class DualModelManagerSafe:
         raw_prompt: str,
         want: str,
         max_tokens: int,
+        stops_override: Optional[List[str]] = None,
+        repeat_penalty_override: Optional[float] = None,
     ) -> AsyncGenerator[str, None]:
         """Bridge a synchronous token generator onto the asyncio loop safely."""
         token_q: asyncio.Queue = asyncio.Queue()
@@ -437,7 +454,12 @@ class DualModelManagerSafe:
         def _producer():
             try:
                 for tok in _stream_raw_completion(
-                    llm, raw_prompt, want=want, max_tokens=max_tokens
+                    llm,
+                    raw_prompt,
+                    want=want,
+                    max_tokens=max_tokens,
+                    stops_override=stops_override,
+                    repeat_penalty_override=repeat_penalty_override,
                 ):
                     loop.call_soon_threadsafe(token_q.put_nowait, tok)
             except Exception as prod_err:
@@ -489,35 +511,48 @@ class DualModelManagerSafe:
         doc_text: str = "",
         history: Optional[List[dict]] = None,
     ) -> AsyncGenerator[str, None]:
-        """Stream tokens immediately with V3/Qwen prompt, high token budget, and auto-continue."""
+        """Stream tokens immediately with V3/Qwen prompt, capped token budget (300/800), repeat guard & smart continue."""
         hist_list = _parse_history_lines(history=history, history_text=history_text)
         want_norm = "coding" if want == "coding" else "nontech"
-        floor = CODING_MAX_TOKENS if want_norm == "coding" else NONTECH_MAX_TOKENS
-        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2(want_norm, prompt), floor)
+        eff_tokens = CODING_MAX_TOKENS if want_norm == "coding" else NONTECH_MAX_TOKENS
+        if max_tokens and int(max_tokens) > 0:
+            eff_tokens = min(int(max_tokens), eff_tokens) if want_norm == "nontech" else min(max(int(max_tokens), 512), CODING_MAX_TOKENS)
 
+        if want_norm == "coding":
+            detected_lang = detect_lang_v3(prompt)
+            stream_fname = expected_fn_v3(prompt, detected_lang)
+            stream_fence = detected_lang.lower().split("+")[0]
+            full_prompt = build_granite_prompt_v3(prompt, detected_lang, doc_text=doc_text)
+            stops_arg = CODING_STOPS_V3
+            rp_arg = CODING_REPEAT_PENALTY
+        else:
+            stream_fname = ""
+            stream_fence = ""
+            full_prompt = build_prompt(
+                prompt,
+                want=want_norm,
+                history_text=history_text,
+                doc_text=doc_text,
+                history=hist_list,
+            )
+            stops_arg = NONTECH_STOPS
+            rp_arg = NONTECH_REPEAT_PENALTY
+
+        need_large_ctx = len(full_prompt) > 6500
         async with self.gen_lock:
             self._active_ops += 1
             try:
-                llm = await asyncio.to_thread(self._load_sync, want_norm)
-                if want_norm == "coding":
-                    detected_lang = detect_lang_v3(prompt)
-                    stream_fname = expected_fn_v3(prompt, detected_lang)
-                    stream_fence = detected_lang.lower().split("+")[0]
-                    full_prompt = build_granite_prompt_v3(prompt, detected_lang, doc_text=doc_text)
-                else:
-                    stream_fname = ""
-                    stream_fence = ""
-                    full_prompt = build_prompt(
-                        prompt,
-                        want=want_norm,
-                        history_text=history_text,
-                        doc_text=doc_text,
-                        history=hist_list,
-                    )
+                llm = await asyncio.to_thread(self._load_sync, want_norm, need_large_ctx)
                 acc = []
                 header_sent = False
+                repeat_stopped = False
                 async for tok in self._stream_prompt_tokens(
-                    llm, full_prompt, want_norm, eff_tokens
+                    llm,
+                    full_prompt,
+                    want_norm,
+                    eff_tokens,
+                    stops_override=stops_arg,
+                    repeat_penalty_override=rp_arg,
                 ):
                     if want_norm == "coding" and not header_sent:
                         header_sent = True
@@ -529,8 +564,12 @@ class DualModelManagerSafe:
                             yield prefix
                     acc.append(tok)
                     yield tok
+                    if want_norm == "nontech" and ("\n" in tok) and has_repeated_line("".join(acc)):
+                        logger.info("[RepeatGuard] Stopping non-tech stream on repeated line.")
+                        repeat_stopped = True
+                        break
 
-                if acc:
+                if acc and not repeat_stopped:
                     partial = "".join(acc)
                     if want_norm == "coding" and (
                         is_truncated_v2(partial, "coding")
@@ -543,24 +582,24 @@ class DualModelManagerSafe:
                         yield "\n"
                         acc.append("\n")
                         async for cont_tok in self._stream_prompt_tokens(
-                            llm, cont_prompt, "coding", 350
+                            llm, cont_prompt, "coding", 300, stops_override=CODING_STOPS_V3, repeat_penalty_override=CODING_REPEAT_PENALTY
                         ):
                             acc.append(cont_tok)
                             yield cont_tok
-                    if want_norm == "coding" and "".join(acc).count("```") % 2 == 1:
-                        yield "\n```"
                     elif want_norm == "nontech":
                         raw_no_tok = _SPECIAL.sub("", clean_special_leaks(partial)).strip()
-                        if is_truncated_v2(raw_no_tok, "nontech"):
+                        if not has_repeated_line(raw_no_tok) and is_truncated_v2(raw_no_tok, "nontech"):
                             logger.info(
-                                "[StreamAutoContinue-NonTech] Non-tech truncated; streaming continuation..."
+                                "[StreamAutoContinue-NonTech] Non-tech truncated; streaming 150-token continuation..."
                             )
                             cont_prompt = build_continue_prompt_v2("nontech", raw_no_tok, prompt)
                             yield "\n"
                             async for cont_tok in self._stream_prompt_tokens(
-                                llm, cont_prompt, "nontech", 350
+                                llm, cont_prompt, "nontech", 150, stops_override=NONTECH_STOPS, repeat_penalty_override=NONTECH_REPEAT_PENALTY
                             ):
                                 yield cont_tok
+                    if want_norm == "coding" and "".join(acc).count("```") % 2 == 1:
+                        yield "\n```"
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
 
@@ -596,11 +635,12 @@ class DualModelManagerSafe:
         """
         detected_lang = detect_lang_v3(prompt)
         filename = detect_filename(prompt) if lang_hint else expected_fn_v3(prompt, detected_lang)
-        eff_tokens = max(int(max_tokens or 0), resolve_max_tokens_v2("coding", prompt), CODING_MAX_TOKENS)
+        eff_tokens = min(max(int(max_tokens or 512), 512), CODING_MAX_TOKENS)
+        need_large_ctx = len(doc_text or "") > 6500
         async with self.gen_lock:
             self._active_ops += 1
             try:
-                llm = await asyncio.to_thread(self._load_sync, "coding")
+                llm = await asyncio.to_thread(self._load_sync, "coding", need_large_ctx)
                 if raw_prompt_override:
                     out = await asyncio.to_thread(
                         _run_raw_completion,
@@ -609,6 +649,8 @@ class DualModelManagerSafe:
                         "coding",
                         eff_tokens,
                         CODING_STOPS_V3,
+                        None,
+                        CODING_REPEAT_PENALTY,
                     )
                 else:
                     v3_prompt = build_granite_prompt_v3(prompt, detected_lang, doc_text=doc_text)
@@ -619,6 +661,8 @@ class DualModelManagerSafe:
                         "coding",
                         eff_tokens,
                         CODING_STOPS_V3,
+                        None,
+                        CODING_REPEAT_PENALTY,
                     )
 
                 if is_code_truncated(out, prompt=prompt, lang_hint=lang_hint) or is_truncated_v2(out, "coding"):
@@ -630,8 +674,10 @@ class DualModelManagerSafe:
                         llm,
                         build_continue_prompt(out),
                         "coding",
-                        350,
+                        300,
                         CODING_STOPS_V3,
+                        None,
+                        CODING_REPEAT_PENALTY,
                     )
                     out = stitch_continuation(out, cont)
 
@@ -652,6 +698,8 @@ class DualModelManagerSafe:
                         "coding",
                         eff_tokens,
                         CODING_STOPS_V3,
+                        None,
+                        CODING_REPEAT_PENALTY,
                     )
                     if fixed:
                         if not raw_prompt_override:
