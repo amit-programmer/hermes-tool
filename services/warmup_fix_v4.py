@@ -41,6 +41,9 @@ async def keep_warm_loop():
                 logger.debug("[KeepWarm V4] Skipping warm tick: model is busy.")
                 continue
             target = dual_manager.current_type or "coding"
+            if target == "vision":
+                await dual_manager.unload_if_vision_idle()
+                continue
             warmed = await dual_manager.warm(target)
             if warmed:
                 logger.info(f"[KeepWarm V4] 1-token keep-warm done for '{target}'.")

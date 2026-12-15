@@ -10,6 +10,7 @@ import gc
 import logging
 import os
 import threading
+import time
 from typing import AsyncGenerator, Generator, List, Optional
 
 from services.code_validator import (
@@ -58,6 +59,9 @@ from services.universal_code_templates import get_template
 
 NONTECH_MAX_TOKENS = 300
 CODING_MAX_TOKENS = 800
+VISION_MAX_TOKENS = 256
+VISION_N_CTX = 2048
+VISION_IDLE_UNLOAD_SEC = float(os.getenv("VISION_IDLE_UNLOAD_SEC", "60"))
 CODING_REPEAT_PENALTY = 1.05
 NONTECH_REPEAT_PENALTY = 1.15
 
@@ -74,7 +78,63 @@ MODELS = {
         "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
         "qwen2.5-1.5b-instruct-q4_k_m.gguf",
     ),
+    "vision": (
+        os.getenv("MOONDREAM_REPO", "corono1/moondream2-2b-q4_k_m-gguf"),
+        os.getenv("MOONDREAM_FILE", "moondream2-text-model-q4_k_m.gguf"),
+    ),
 }
+
+VISION_MMPROJ = (
+    os.getenv("MOONDREAM_MMPROJ_REPO", "moondream/moondream2-gguf"),
+    os.getenv("MOONDREAM_MMPROJ_FILE", "moondream2-mmproj-f16.gguf"),
+)
+
+
+def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
+    """
+    Lazy vision gate: returns True ONLY when image/video context is active AND the question
+    requires visual aesthetics/mood/expression/design judgment that OCR+color+shape cannot answer.
+    """
+    doc = doc_text or ""
+    is_media = any(
+        marker in doc
+        for marker in ("[IMAGE FACTS]", "IMAGE ANALYSIS", "[VIDEO FACTS]", "Image Document:", "Video File:")
+    )
+    if not is_media:
+        return False
+
+    p = (user_prompt or "").lower()
+    # Factual OCR/color/shape/audio queries stay fast (2-4s) on Qwen + extracted facts
+    aesthetic_or_scene_triggers = (
+        "kaisa lag raha",
+        "kaise lag raha",
+        "kaisi lag rahi",
+        "aesthetic",
+        "mood",
+        "feeling",
+        "vibe",
+        "emotion",
+        "expression",
+        "face",
+        "chehra",
+        "behtar kaise",
+        "improve design",
+        "design ko behtar",
+        "design review",
+        "scene",
+        "describe the image",
+        "describe this image",
+        "what is happening in",
+        "photo me log",
+    )
+    if any(k in p for k in aesthetic_or_scene_triggers):
+        return True
+
+    # If OCR & shape detection both returned nothing, allow lazy vision fallback for general visual questions
+    ocr_empty = ("koi text nahi mila" in doc) and ("no circle detected" in doc)
+    if ocr_empty and any(k in p for k in ("kya dikh raha", "kya hai isme", "image me kya", "photo me kya")):
+        return True
+    return False
 
 
 def _parse_history_lines(
@@ -246,6 +306,9 @@ class DualModelManagerSafe:
     def __init__(self):
         self.current = None
         self.current_type: Optional[str] = None
+        self._vision_chat_handler = None
+        self._last_vision_used_at: float = 0.0
+        self._vision_unload_task: Optional[asyncio.Task] = None
         self._gen_lock: Optional[asyncio.Lock] = None
         self._thread_lock = threading.RLock()
         self._swapping: bool = False
@@ -270,9 +333,12 @@ class DualModelManagerSafe:
             self._gen_lock is not None and self._gen_lock.locked()
         )
 
-    def _get_path(self, want: str) -> str:
-        want_norm = "coding" if want == "coding" else "nontech"
-        repo, fname = MODELS[want_norm]
+    def _normalize_slot(self, want: str) -> str:
+        if want in ("coding", "vision"):
+            return want
+        return "nontech"
+
+    def _download_hf_file(self, repo: str, fname: str) -> str:
         os.makedirs(MODEL_DIR, exist_ok=True)
         path = os.path.join(MODEL_DIR, fname)
         if os.path.exists(path):
@@ -284,26 +350,37 @@ class DualModelManagerSafe:
         hf_hub_download(repo_id=repo, filename=fname, local_dir=MODEL_DIR)
         return path
 
+    def _get_path(self, want: str) -> str:
+        want_norm = self._normalize_slot(want)
+        repo, fname = MODELS[want_norm]
+        return self._download_hf_file(repo, fname)
+
+    def _get_vision_mmproj_path(self) -> str:
+        repo, fname = VISION_MMPROJ
+        return self._download_hf_file(repo, fname)
+
     def _unload_current_sync(self) -> None:
         """Close C++ handles under _thread_lock before dropping references to prevent GGML_ASSERT."""
         with self._thread_lock:
-            if self.current is None:
+            if self.current is None and self._vision_chat_handler is None:
                 return
-            logger.info(f"Safe unload: closing '{self.current_type}' before swap")
+            logger.info(f"Safe unload: closing '{self.current_type}' before swap/idle release")
             close_fn = getattr(self.current, "close", None)
             if callable(close_fn):
                 try:
                     close_fn()
                 except Exception as err:
                     logger.warning(f"Error closing Llama instance cleanly: {err}")
-            del self.current
+            if self.current is not None:
+                del self.current
             self.current = None
+            self._vision_chat_handler = None
             self.current_type = None
             gc.collect()
 
     def _load_sync(self, want: str, need_large_ctx: bool = False):
-        want_norm = "coding" if want == "coding" else "nontech"
-        target_ctx = 4096 if need_large_ctx else 2048
+        want_norm = self._normalize_slot(want)
+        target_ctx = VISION_N_CTX if want_norm == "vision" else (4096 if need_large_ctx else 2048)
         with self._thread_lock:
             loaded_ctx = getattr(self, "_loaded_ctx", 2048)
             if (
@@ -322,16 +399,34 @@ class DualModelManagerSafe:
 
                 threads = int(os.getenv("CPU_THREADS", "2"))
                 threads_batch = int(os.getenv("CPU_THREADS_BATCH", "4"))
-                self.current = Llama(
-                    model_path=path,
-                    n_ctx=target_ctx,
-                    n_threads=threads,
-                    n_threads_batch=threads_batch,
-                    n_batch=256,
-                    use_mmap=True,
-                    use_mlock=False,
-                    verbose=False,
-                )
+                if want_norm == "vision":
+                    from llama_cpp.llama_chat_format import MoondreamChatHandler
+
+                    mmproj_path = self._get_vision_mmproj_path()
+                    self._vision_chat_handler = MoondreamChatHandler(clip_model_path=mmproj_path)
+                    self.current = Llama(
+                        model_path=path,
+                        chat_handler=self._vision_chat_handler,
+                        n_ctx=VISION_N_CTX,
+                        n_threads=threads,
+                        n_threads_batch=threads_batch,
+                        n_batch=256,
+                        use_mmap=True,
+                        use_mlock=False,
+                        verbose=False,
+                    )
+                    self._last_vision_used_at = time.time()
+                else:
+                    self.current = Llama(
+                        model_path=path,
+                        n_ctx=target_ctx,
+                        n_threads=threads,
+                        n_threads_batch=threads_batch,
+                        n_batch=256,
+                        use_mmap=True,
+                        use_mlock=False,
+                        verbose=False,
+                    )
                 self.current_type = want_norm
                 self._loaded_ctx = target_ctx
                 logger.info(
@@ -343,7 +438,7 @@ class DualModelManagerSafe:
 
     async def get_model(self, want: str = "coding"):
         """Return the loaded model, loading/swapping safely under _gen_lock."""
-        want_norm = "coding" if want == "coding" else "nontech"
+        want_norm = self._normalize_slot(want)
         if self.current is not None and self.current_type == want_norm:
             return self.current
         async with self.gen_lock:
@@ -721,6 +816,88 @@ class DualModelManagerSafe:
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
 
+    async def unload_if_vision_idle(self) -> bool:
+        """Auto-unload Moondream2 if idle >= VISION_IDLE_UNLOAD_SEC (default 60s) to free RAM for chat."""
+        if self.current_type != "vision" or self.is_busy:
+            return False
+        idle_for = time.time() - (self._last_vision_used_at or 0.0)
+        if idle_for < VISION_IDLE_UNLOAD_SEC:
+            return False
+        async with self.gen_lock:
+            if self.current_type != "vision" or self._swapping:
+                return False
+            if (time.time() - (self._last_vision_used_at or 0.0)) < VISION_IDLE_UNLOAD_SEC:
+                return False
+            await asyncio.to_thread(self._unload_current_sync)
+            logger.info("[VisionAutoUnload] Unloaded Moondream2 after 60s idle.")
+            return True
+
+    def _schedule_vision_unload(self) -> None:
+        """Reset 60s idle timer after each vision inference."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._vision_unload_task and not self._vision_unload_task.done():
+            self._vision_unload_task.cancel()
+
+        async def _wait_and_unload():
+            try:
+                await asyncio.sleep(VISION_IDLE_UNLOAD_SEC + 0.5)
+                await self.unload_if_vision_idle()
+            except asyncio.CancelledError:
+                pass
+            except Exception as err:
+                logger.debug(f"Vision auto-unload skipped: {err}")
+
+        self._vision_unload_task = loop.create_task(_wait_and_unload())
+
+    async def generate_vision_safe(
+        self,
+        prompt: str,
+        image_data_url: str = "",
+        doc_facts: str = "",
+        max_tokens: int = VISION_MAX_TOKENS,
+    ) -> str:
+        """
+        Lazy Moondream2 multimodal completion (n_ctx=2048, single-slot swap + 60s auto-unload).
+        Falls back cleanly to Qwen + extracted OCR/color/shape facts if image preview/vision model unavailable.
+        """
+        if not image_data_url:
+            return await self.generate_nontech_v2(prompt, doc_text=doc_facts)
+        try:
+            async with self.gen_lock:
+                self._active_ops += 1
+                try:
+                    llm = await asyncio.to_thread(self._load_sync, "vision", False)
+                    vision_prompt = (
+                        f"Answer concisely in clear Hinglish/English based on the image.\nQuestion: {prompt}"
+                    )
+                    res = await asyncio.to_thread(
+                        llm.create_chat_completion,
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                                    {"type": "text", "text": vision_prompt},
+                                ],
+                            }
+                        ],
+                        max_tokens=min(int(max_tokens or VISION_MAX_TOKENS), VISION_MAX_TOKENS),
+                        temperature=0.2,
+                    )
+                    self._last_vision_used_at = time.time()
+                    ans = (res["choices"][0]["message"].get("content") or "").strip()
+                    if ans:
+                        self._schedule_vision_unload()
+                        return ans
+                finally:
+                    self._active_ops = max(0, self._active_ops - 1)
+        except Exception as err:
+            logger.warning(f"[VisionFallback] Moondream2 unavailable/failed ({err}); falling back to Qwen + extracted facts.")
+        return await self.generate_nontech_v2(prompt, doc_text=doc_facts)
+
     def _warm_sync(self, want: str) -> bool:
         """Execute 1-token warmup strictly under _thread_lock to prevent GGML_ASSERT on closed context."""
         with self._thread_lock:
@@ -754,6 +931,9 @@ DualModelManager = DualModelManagerSafe
 __all__ = [
     "MODEL_DIR",
     "MODELS",
+    "VISION_MMPROJ",
+    "VISION_IDLE_UNLOAD_SEC",
+    "needs_vision_model",
     "DualModelManagerSafe",
     "DualModelManager",
     "safe_dual_manager",

@@ -5,8 +5,16 @@ Verifies file size limits, MIME magic byte signatures, and prevents dangerous do
 """
 import os
 
-# Maximum file size allowed: 10MB (optimal for ZeroGPU memory constraints)
+# Maximum file sizes allowed:
+# - Images: 5MB (fast OCR/color/shape extraction)
+# - Videos: 50MB (up to 60s audio + 6 sampled frames)
+# - Documents/other: 10MB
 MAX_SIZE = 10 * 1024 * 1024
+MAX_IMAGE_SIZE = 5 * 1024 * 1024
+MAX_VIDEO_SIZE = 50 * 1024 * 1024
+
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico")
+_VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".avi", ".mov")
 
 try:
     import magic
@@ -22,7 +30,7 @@ except Exception:
 def check_file(file_path: str, file_name: str):
     """
     Validates an uploaded file for security hazards:
-    1. Size Check - Restricts files > 10MB to protect memory.
+    1. Size Check - Enforces 5MB for images, 50MB for videos, 10MB for documents.
     2. Magic Signature Check - Detects executables disguised as documents via MIME type.
     3. Double Extension Check - Catches dangerous filenames like 'report.pdf.exe'.
     
@@ -33,15 +41,21 @@ def check_file(file_path: str, file_name: str):
     if not os.path.exists(file_path):
         return False, "File not found on server"
 
+    lower_name = (file_name or "").lower()
     file_size = os.path.getsize(file_path)
-    if file_size > MAX_SIZE:
+    if lower_name.endswith(_IMAGE_EXTS):
+        if file_size > MAX_IMAGE_SIZE:
+            return False, f"Image 5MB se badi hai ({file_size / (1024*1024):.1f}MB). Max 5MB allowed hai."
+    elif lower_name.endswith(_VIDEO_EXTS):
+        if file_size > MAX_VIDEO_SIZE:
+            return False, f"Video 50MB se badi hai ({file_size / (1024*1024):.1f}MB). Max 50MB allowed hai."
+    elif file_size > MAX_SIZE:
         return False, f"File 10MB se badi hai ({file_size / (1024*1024):.1f}MB)."
 
     if file_size == 0:
         return False, "Uploaded file is completely empty (0 bytes)."
 
     # 2. Dangerous Double Extension Check
-    lower_name = file_name.lower()
     dangerous_exts = (".exe", ".bat", ".cmd", ".sh", ".vbs", ".js", ".ps1", ".com", ".scr", ".pif", ".bin")
     if lower_name.count(".") > 1 and any(lower_name.endswith(d) for d in dangerous_exts):
         return False, "Double extension wali dangerous file hai"

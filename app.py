@@ -125,6 +125,7 @@ from services.auto_ping import keep_alive_loop
 from services.dual_model_manager_safe import (
     dual_manager,
     generate_dual,
+    needs_vision_model,
     safe_dual_manager,
     stream_dual,
 )
@@ -158,13 +159,17 @@ from services.neon_db import (
     search_old_chats as neon_search_chats,
 )
 from services.doc_context import (
+    classify_doc_type,
     extract_pdf_projects,
     get_doc_context,
     get_doc_context_typed,
+    get_session_media_thumb,
     is_image_doc,
+    save_session_media_thumb,
     split_attached_message,
 )
-from services.image_analyzer import analyze_image
+from services.image_analyzer import analyze_image, make_media_thumbnail_b64
+from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.web_both import (
     format_web_context,
     format_web_sources,
@@ -596,12 +601,12 @@ async def handle_chat(
     if not msg:
         msg = raw_msg
 
-    # Resolve doc_text + doc_hash + category (chat/doc/image) BEFORE routing; image NEVER mixes old PDFs
+    # Resolve doc_text + doc_hash + category (chat/doc/image/video) BEFORE routing; media NEVER mixes old PDFs
     doc_text, doc_hash, cache_cat = get_doc_context_typed(
         session_id, msg, fallback_doc_text=inline_doc or doc_text
     )
     has_doc = bool(doc_text)
-    is_img_ctx = cache_cat == "image"
+    is_media_ctx = cache_cat in ("image", "video")
     route = identify_message(msg, has_doc=has_doc)
     want = "coding" if is_coding(msg) else "nontech"
     skip_greeting = (want == "coding") or has_doc
@@ -623,8 +628,8 @@ async def handle_chat(
     if route == "identity" and not skip_greeting:
         return "Main Somi hu. Tumhari coding aur AI assistant. Batao aaj kya banana hai?"
 
-    # 2B. Deterministic PDF project shortcut (only for non-image PDFs)
-    if has_doc and not is_img_ctx and ("pdf" in doc_text.lower() or "1." in doc_text):
+    # 2B. Deterministic PDF project shortcut (only for non-image/non-video PDFs)
+    if has_doc and not is_media_ctx and ("pdf" in doc_text.lower() or "1." in doc_text):
         p_low = msg.lower()
         projects = extract_pdf_projects(doc_text)
         if projects:
@@ -698,6 +703,7 @@ async def handle_chat(
             bounded_history = format_history_for_route(neon_rows, want, is_browser=live_web)
 
     web_source_used = ""
+    used_vision_model = False
     try:
         effective_max = max(effective_max, resolve_max_tokens(want, max_tokens))
 
@@ -762,13 +768,24 @@ async def handle_chat(
                         merged_doc = f"{web_ctx}\n\n{gen_doc_base}".strip() if gen_doc_base else web_ctx
 
                     try:
-                        ans = await safe_dual_manager.generate_nontech_v2(
-                            gen_msg,
-                            max_tokens=effective_max,
-                            history=bounded_history,
-                            history_text=history_text,
-                            doc_text=merged_doc,
-                        )
+                        if is_media_ctx and needs_vision_model(gen_msg, doc_text):
+                            thumb_b64 = get_session_media_thumb(session_id)
+                            logger.info("Escalating visual aesthetic/scene query lazily to Moondream2 Vision...")
+                            used_vision_model = True
+                            ans = await safe_dual_manager.generate_vision_safe(
+                                gen_msg,
+                                image_data_url=thumb_b64,
+                                doc_facts=merged_doc,
+                                max_tokens=256,
+                            )
+                        else:
+                            ans = await safe_dual_manager.generate_nontech_v2(
+                                gen_msg,
+                                max_tokens=effective_max,
+                                history=bounded_history,
+                                history_text=history_text,
+                                doc_text=merged_doc,
+                            )
                     except Exception:
                         if web_res and web_res.get("answer"):
                             ans = web_res["answer"][:600]
@@ -795,7 +812,7 @@ async def handle_chat(
 
         history_ans = (ans or "").split("\nSources")[0].strip()
         elapsed_ms = int((time.time() - t_chat_start) * 1000)
-        model_label = "Granite-3B" if want == "coding" else "Qwen-1.5B"
+        model_label = "Moondream2" if used_vision_model else ("Granite-3B" if want == "coding" else "Qwen-1.5B")
         # P2: Non-blocking DB write so Neon latency/failure never slows or breaks chat
         asyncio.create_task(
             asyncio.to_thread(
@@ -2058,6 +2075,7 @@ def extract_image(filename: str, file_bytes: bytes, size_kb: float) -> dict:
             meta_lines.append("")
             meta_lines.append(ocr_analysis)
 
+        thumb_b64 = make_media_thumbnail_b64(img, max_dim=384)
         full_doc = "\n".join(meta_lines)
         return {
             "extracted_text": full_doc,
@@ -2070,6 +2088,7 @@ def extract_image(filename: str, file_bytes: bytes, size_kb: float) -> dict:
                 "ocr_status": "enabled" if ocr_analysis else "disabled",
                 "word_count": len(ocr_analysis.split()),
             },
+            "_thumbnail_b64": thumb_b64,
             "error": None
         }
     except Exception as e:
@@ -2140,18 +2159,17 @@ def extract_content_from_file(filename: str, file_bytes: bytes) -> dict:
             result.update(res)
             return result
 
-        # 7. Audio / Video files
+        # 7. Audio / Video files (Whisper-Tiny audio + 2s interval max 6 frames 384px OCR/Color/Shape)
         if ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".mp4", ".mkv", ".webm", ".avi", ".mov"):
-            media_type = "Audio" if ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac") else "Video"
-            desc = (
-                f"### {media_type} File: `{filename}`\n"
-                f"- **Format:** {ext.upper()[1:]} | **Size:** {size_kb:,} KB\n\n"
-                f"Direct {media_type.lower()} file metadata parsed without vector database. "
-                f"You may ask questions, transcription guidance, or processing instructions regarding this media."
-            )
-            result["extracted_text"] = desc
-            result["summary"] = f"{media_type} file ({size_kb:,} KB)"
-            result["metadata"] = {"media_type": media_type, "format": ext}
+            if ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
+                aud = analyze_audio_bytes(file_bytes, filename)
+                result.update(aud)
+                return result
+            vid = analyze_video_bytes(file_bytes, filename)
+            thumb = vid.pop("thumbnail_b64", "")
+            result.update(vid)
+            if thumb:
+                result["_thumbnail_b64"] = thumb
             return result
 
         # 8. Generic binary / unknown fallback
@@ -2214,6 +2232,7 @@ async def extract_file_endpoint(
         # 3. STEP 2: Content-Hash Scoped Cache Check (prevents stale collision across files with same name)
         cached_res = get_from_cache(cache_name_key, "extract")
         if cached_res and isinstance(cached_res, dict):
+            resp_cached = {k: v for k, v in cached_res.items() if k != "_thumbnail_b64"}
             if session_id and cached_res.get("success", True):
                 sess = session_memory_store.get_or_create(session_id)
                 ext_txt = cached_res.get("extracted_text", "")
@@ -2223,13 +2242,15 @@ async def extract_file_endpoint(
                     summary=cached_res.get("summary", ""),
                     size_kb=cached_res.get("size_kb", 0.0)
                 )
-                d_type = "image" if is_image_doc(filename, ext_txt) else "doc"
+                if cached_res.get("_thumbnail_b64"):
+                    save_session_media_thumb(session_id, cached_res["_thumbnail_b64"])
+                d_type = classify_doc_type(filename, ext_txt)
                 background_tasks.add_task(neon_save_doc, session_id, content_hash, filename, ext_txt, d_type)
-                cached_res["session_id"] = session_id
-                cached_res["pinned_to_session"] = True
-                cached_res["doc_id"] = pinned_doc.doc_id
-            cached_res["from_cache"] = True
-            return JSONResponse(status_code=200, content=cached_res)
+                resp_cached["session_id"] = session_id
+                resp_cached["pinned_to_session"] = True
+                resp_cached["doc_id"] = pinned_doc.doc_id
+            resp_cached["from_cache"] = True
+            return JSONResponse(status_code=200, content=resp_cached)
 
         # 4. STEP 3: Multi-Format Extraction
         res = extract_content_from_file(filename, content_bytes)
@@ -2244,7 +2265,9 @@ async def extract_file_endpoint(
                 summary=res.get("summary", ""),
                 size_kb=res.get("size_kb", 0.0)
             )
-            d_type = "image" if is_image_doc(filename, ext_txt) else "doc"
+            if res.get("_thumbnail_b64"):
+                save_session_media_thumb(session_id, res["_thumbnail_b64"])
+            d_type = classify_doc_type(filename, ext_txt)
             background_tasks.add_task(neon_save_doc, session_id, content_hash, filename, ext_txt, d_type)
             res["session_id"] = session_id
             res["pinned_to_session"] = True
@@ -2254,7 +2277,8 @@ async def extract_file_endpoint(
         if res.get("success", True):
             save_to_cache(cache_name_key, "extract", res)
 
-        return JSONResponse(status_code=200, content=res)
+        resp_payload = {k: v for k, v in res.items() if k != "_thumbnail_b64"}
+        return JSONResponse(status_code=200, content=resp_payload)
     except Exception as e:
         logger.error(f"Error in /v1/files/extract: {e}")
         return JSONResponse(status_code=500, content={"success": False, "error": str(e), "extracted_text": ""})
@@ -3693,7 +3717,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
 
         <div class="pill-input-box" id="pillInputBox">
           <!-- Hidden File Upload Input -->
-          <input type="file" id="fileInput" style="display: none;" accept=".pdf,.docx,.doc,.xlsx,.xls,.csv,.tsv,.pptx,.txt,.md,.py,.js,.jsx,.ts,.tsx,.html,.css,.json,.xml,.sql,.yaml,.yml,.png,.jpg,.jpeg,.webp,.bmp,.mp3,.wav,.m4a">
+          <input type="file" id="fileInput" style="display: none;" accept=".pdf,.docx,.doc,.xlsx,.xls,.csv,.tsv,.pptx,.txt,.md,.py,.js,.jsx,.ts,.tsx,.html,.css,.json,.xml,.sql,.yaml,.yml,.png,.jpg,.jpeg,.webp,.bmp,.mp3,.wav,.m4a,.ogg,.flac,.mp4,.mkv,.webm,.avi,.mov">
           
           <!-- Attachment Paperclip Button -->
           <button type="button" id="attachBtn" class="attach-pill-btn" title="Attach Document, Sheet, Image or File">

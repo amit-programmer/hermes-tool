@@ -763,6 +763,176 @@ def test_p0_to_p3_fixes():
         if prev_db is not None:
             os.environ["DATABASE_URL"] = prev_db
 
+
+def test_image_video_and_lazy_moondream_vision():
+    import asyncio
+    import os
+    import shutil
+    import tempfile
+    import time
+    import types
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+
+    import security_check
+    from services.doc_context import classify_doc_type, get_doc_context_typed, get_session_media_thumb, save_session_media_thumb
+    from services.dual_model_manager_safe import (
+        MODELS,
+        VISION_IDLE_UNLOAD_SEC,
+        VISION_MMPROJ,
+        VISION_N_CTX,
+        DualModelManagerSafe,
+        needs_vision_model,
+    )
+    from services.image_analyzer import analyze_image_pil_and_bgr, format_image_facts, make_media_thumbnail_b64
+    from services.video_analyzer import MAX_FRAMES, FRAME_MAX_DIM, MAX_VIDEO_BYTES, MAX_VIDEO_SEC, analyze_video_bytes
+    from session_memory import session_memory_store
+
+    # 1. Synthetic DSA-style logo (black bg, white outer circle cut on LEFT, white bold center glyph)
+    img_left = Image.new("RGB", (240, 240), (0, 0, 0))
+    d = ImageDraw.Draw(img_left)
+    # Arc from -50 deg to +230 deg? Wait: Pillow angle 0=3 o'clock (right), 90=bottom, 180=left, 270=top
+    # To leave LEFT (180 deg) open, draw from 230 to 490 (i.e. bottom-left -> bottom -> right -> top -> top-left)
+    d.arc((24, 24, 216, 216), start=225, end=135, fill=(255, 255, 255), width=16)
+    d.rectangle((86, 95, 154, 145), fill=(255, 255, 255))
+
+    facts_left = analyze_image_pil_and_bgr(img_left)
+    facts_block = format_image_facts(facts_left)
+    assert "[IMAGE FACTS]" in facts_block
+    assert "black (#000000)" in facts_left["background"]
+    assert "white (#FFFFFF)" in facts_left["text_color"]
+    assert "#000000" in facts_left["top3_colors"] and "#FFFFFF" in facts_left["top3_colors"]
+    assert "left" in facts_left["shape"].lower() and "circle" in facts_left["shape"].lower()
+    assert facts_left["font"] == "bold"
+
+    # Right-side gap check
+    img_right = Image.new("RGB", (240, 240), (0, 0, 0))
+    d2 = ImageDraw.Draw(img_right)
+    d2.arc((24, 24, 216, 216), start=45, end=315, fill=(255, 255, 255), width=16)
+    facts_right = analyze_image_pil_and_bgr(img_right)
+    assert "right" in facts_right["shape"].lower()
+
+    thumb_uri = make_media_thumbnail_b64(img_left, max_dim=384)
+    assert thumb_uri.startswith("data:image/jpeg;base64,")
+
+    # 2. Media upload size limits: Image 5MB, Video 50MB, Doc 10MB
+    with tempfile.TemporaryDirectory() as td:
+        big_img = Path(td) / "big.png"
+        with open(big_img, "wb") as f:
+            f.seek(6 * 1024 * 1024)
+            f.write(b"\x89PNG\r\n\x1a\n")
+        ok_img, msg_img = security_check.check_file(str(big_img), "big.png")
+        assert ok_img is False and "5MB" in msg_img
+
+        ok_vid_path = Path(td) / "clip.mp4"
+        with open(ok_vid_path, "wb") as f:
+            f.write(b"\x00" * 1024)
+        ok_v, _ = security_check.check_file(str(ok_vid_path), "clip.mp4")
+        assert ok_v is True
+
+    # 3. Video analyzer limits & [VIDEO FACTS] output
+    assert MAX_VIDEO_BYTES == 50 * 1024 * 1024
+    assert MAX_VIDEO_SEC == 60.0 and MAX_FRAMES == 6 and FRAME_MAX_DIM == 384
+    too_big_vid = analyze_video_bytes(b"0" * (MAX_VIDEO_BYTES + 10), "huge.mp4")
+    assert "50MB" in too_big_vid["extracted_text"]
+
+    # Create a tiny valid MP4 with OpenCV and verify frame sampling + 384px resize + [VIDEO FACTS]
+    import cv2
+    import numpy as np
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tf:
+        mp4_path = tf.name
+    try:
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        vw = cv2.VideoWriter(mp4_path, fourcc, 2.0, (480, 480))
+        for i in range(8):
+            frame = np.zeros((480, 480, 3), dtype=np.uint8)
+            cv2.circle(frame, (240, 240), 100 + i * 2, (255, 255, 255), 10)
+            vw.write(frame)
+        vw.release()
+        with open(mp4_path, "rb") as vf:
+            v_res = analyze_video_bytes(vf.read(), "demo.mp4")
+        assert "[VIDEO FACTS]" in v_res["extracted_text"]
+        assert v_res["metadata"]["frames_sampled"] <= 6
+    finally:
+        if os.path.exists(mp4_path):
+            os.unlink(mp4_path)
+
+    # 4. Lazy vision escalation gate & follow-up Neon/session isolation
+    assert needs_vision_model("image me background kya hai?", facts_block) is False
+    assert needs_vision_model("circle kata hua left hai ya right?", facts_block) is False
+    assert needs_vision_model("ye image dekh kar kaisa lag raha hai aesthetic?", facts_block) is True
+    assert needs_vision_model("is design ko behtar kaise banaye?", facts_block) is True
+    assert needs_vision_model("video me pehle kya aaya baad me kya aaya?", "[VIDEO FACTS]\naudio text: hello") is False
+
+    # 5. Moondream2 config, single-slot swap, and 60s auto-unload
+    assert "moondream2" in MODELS["vision"][1].lower()
+    assert "mmproj" in VISION_MMPROJ[1].lower()
+    assert VISION_N_CTX == 2048 and VISION_IDLE_UNLOAD_SEC == 60.0
+
+    mgr = DualModelManagerSafe()
+    vision_calls = []
+
+    class FakeMoondreamHandler:
+        def __init__(self, clip_model_path=""):
+            self.clip_model_path = clip_model_path
+
+    class FakeVisionLlama:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.closed = False
+        def close(self):
+            self.closed = True
+        def create_chat_completion(self, messages, max_tokens=256, temperature=0.2):
+            vision_calls.append((self.kwargs.get("n_ctx"), messages))
+            return {"choices": [{"message": {"content": "Design clean aur minimal black-white contrast me hai."}}]}
+
+    fake_lcpp = types.ModuleType("llama_cpp")
+    fake_lcpp.Llama = FakeVisionLlama
+    fake_fmt = types.ModuleType("llama_cpp.llama_chat_format")
+    fake_fmt.MoondreamChatHandler = FakeMoondreamHandler
+    prev_lcpp = sys.modules.get("llama_cpp")
+    prev_fmt = sys.modules.get("llama_cpp.llama_chat_format")
+    sys.modules["llama_cpp"] = fake_lcpp
+    sys.modules["llama_cpp.llama_chat_format"] = fake_fmt
+    mgr._download_hf_file = lambda repo, fname: f"/tmp/{fname}"
+    try:
+        v_ans = asyncio.run(mgr.generate_vision_safe("ye image dekh kar kaisa lag raha hai?", image_data_url=thumb_uri))
+        assert "contrast" in v_ans
+        assert mgr.current_type == "vision"
+        assert vision_calls[0][0] == 2048
+
+        # Idle < 60s stays loaded; idle >= 60s auto-unloads
+        assert asyncio.run(mgr.unload_if_vision_idle()) is False
+        mgr._last_vision_used_at = time.time() - 65.0
+        assert asyncio.run(mgr.unload_if_vision_idle()) is True
+        assert mgr.current is None and mgr.current_type is None
+    finally:
+        if prev_lcpp is not None:
+            sys.modules["llama_cpp"] = prev_lcpp
+        else:
+            sys.modules.pop("llama_cpp", None)
+        if prev_fmt is not None:
+            sys.modules["llama_cpp.llama_chat_format"] = prev_fmt
+        else:
+            sys.modules.pop("llama_cpp.llama_chat_format", None)
+
+    # 6. Follow-up persistence across turns (video & image never pull stale PDF)
+    sid = "sess_media_followup_test"
+    sess_m = session_memory_store.get_or_create(sid)
+    try:
+        save_session_media_thumb(sid, thumb_uri)
+        assert get_session_media_thumb(sid).startswith("data:image/jpeg;base64,")
+        sess_m.pin_document("resume.pdf", "PDF content only", "pdf")
+        sess_m.pin_document("demo.mp4", "[VIDEO FACTS]\naudio text: Redis tutorial\nframe 1 (0.0s): text: Redis", "video")
+        assert classify_doc_type("demo.mp4", "[VIDEO FACTS]") == "video"
+        v_ctx, _, v_cat = get_doc_context_typed(sid, "video me pehle kya aaya?")
+        assert v_cat == "video" and "Redis tutorial" in v_ctx and "PDF content only" not in v_ctx
+    finally:
+        shutil.rmtree(Path(f"./pinned_docs/{sid}"), ignore_errors=True)
+        thumb_file = Path(f"./media_cache/{sid}.thumb")
+        if thumb_file.exists():
+            thumb_file.unlink()
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -787,4 +957,5 @@ if __name__ == '__main__':
     test_5_pipeline_fixes()
     test_notes_and_feedback_learning()
     test_p0_to_p3_fixes()
+    test_image_video_and_lazy_moondream_vision()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

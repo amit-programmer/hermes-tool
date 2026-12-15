@@ -7,6 +7,7 @@ Unified Document Context layer for ALL routes (Non-tech, Coding, Image, PDF).
 - Computes SHA256 doc_hash + cache category (`chat` | `doc` | `image`)
 """
 import hashlib
+import os
 import re
 from typing import List, Optional, Tuple
 
@@ -19,8 +20,14 @@ from big_file_handler import extract_chunks, find_relevant_chunks
 from services.neon_db import get_docs_for_session as neon_get_docs
 from session_memory import session_memory_store
 
-_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".ico")
+_VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".avi", ".mov")
 _SMALL_PDF_CHAR_LIMIT = 8000  # ~2000 tokens -> pass whole doc without chunking
+_MEDIA_CACHE_DIR = (
+    "/data/media_cache"
+    if (os.path.exists("/data") and os.access("/data", os.W_OK))
+    else os.path.abspath("./media_cache")
+)
 
 _ATTACHED_WRAPPER_RE = re.compile(
     r"\[ATTACHED FILE:\s*(?P<fname>[^\]]+?)\s*\([^\)]*\)\]\s*--- BEGIN FILE CONTENT ---\s*(?P<body>.*?)\s*--- END FILE CONTENT ---\s*(?:User Question:\s*(?P<q>.*))?$",
@@ -34,7 +41,57 @@ def is_image_doc(filename: str = "", content: str = "") -> bool:
     if fn.endswith(_IMAGE_EXTS):
         return True
     c = content or ""
-    return "IMAGE ANALYSIS" in c or "Image (" in c[:200]
+    return "[IMAGE FACTS]" in c or "IMAGE ANALYSIS" in c or "Image (" in c[:200] or "Image Document:" in c[:200]
+
+
+def is_video_doc(filename: str = "", content: str = "") -> bool:
+    """Return True if attachment is a video or [VIDEO FACTS] block."""
+    fn = (filename or "").strip().lower()
+    if fn.endswith(_VIDEO_EXTS):
+        return True
+    c = content or ""
+    return "[VIDEO FACTS]" in c or "Video File:" in c[:200]
+
+
+def classify_doc_type(filename: str = "", content: str = "") -> str:
+    """Classify document type as 'image', 'video', or 'doc'."""
+    if is_image_doc(filename, content):
+        return "image"
+    if is_video_doc(filename, content):
+        return "video"
+    return "doc"
+
+
+def save_session_media_thumb(session_id: Optional[str], data_uri: str) -> None:
+    """Persist compact 384px JPEG base64 thumbnail on disk by session_id for lazy vision escalation."""
+    if not session_id or not data_uri or not data_uri.startswith("data:image/"):
+        return
+    safe_sid = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_id)[:80]
+    for cache_dir in (_MEDIA_CACHE_DIR, os.path.abspath("./media_cache")):
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            path = os.path.join(cache_dir, f"{safe_sid}.thumb")
+            with open(path, "w", encoding="ascii") as fh:
+                fh.write(data_uri)
+            return
+        except Exception:
+            continue
+
+
+def get_session_media_thumb(session_id: Optional[str]) -> str:
+    """Load saved 384px preview data URI for lazy vision escalation, or '' if absent."""
+    if not session_id:
+        return ""
+    safe_sid = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_id)[:80]
+    for cache_dir in (_MEDIA_CACHE_DIR, os.path.abspath("./media_cache")):
+        try:
+            path = os.path.join(cache_dir, f"{safe_sid}.thumb")
+            if os.path.exists(path):
+                with open(path, "r", encoding="ascii") as fh:
+                    return fh.read().strip()
+        except Exception:
+            continue
+    return ""
 
 
 def extract_pdf_text(path: str) -> str:
@@ -92,11 +149,12 @@ def get_doc_context_typed(
     cache_category is one of 'image' | 'doc' | 'chat'.
     """
     p_low = (user_prompt or "").lower()
-    asks_image = any(k in p_low for k in ("image", "photo", "pic", "logo", "screenshot", "picture"))
+    asks_image = any(k in p_low for k in ("image", "photo", "pic", "logo", "screenshot", "picture", "circle", "font", "kata hua", "background", "text color"))
+    asks_video = any(k in p_low for k in ("video", "clip", "frame", "audio", "bola gaya", "pehle kya", "baad me"))
     asks_pdf = any(k in p_low for k in ("pdf", "project", "document", "resume", "report", "file me"))
 
     fb = (fallback_doc_text or "").strip()
-    fb_is_image = bool(fb and is_image_doc("", fb))
+    fb_type = classify_doc_type("", fb) if fb else "chat"
 
     doc_items = []
     if session_id:
@@ -107,7 +165,7 @@ def get_doc_context_typed(
             for d in raw_items:
                 txt = (d.extracted_text or "").strip()
                 if txt:
-                    doc_items.append((d.filename, txt, is_image_doc(d.filename, txt)))
+                    doc_items.append((d.filename, txt, classify_doc_type(d.filename, txt)))
         else:
             # P2: Restore docs from Neon Postgres if STM session expired
             restored = neon_get_docs(session_id)
@@ -115,29 +173,37 @@ def get_doc_context_typed(
                 fn = row.get("filename") or "restored_doc"
                 txt = (row.get("extracted_text") or "").strip()
                 if txt:
-                    doc_items.append((fn, txt, (row.get("doc_type") == "image") or is_image_doc(fn, txt)))
+                    dt = row.get("doc_type") if row.get("doc_type") in ("image", "video", "doc") else classify_doc_type(fn, txt)
+                    doc_items.append((fn, txt, dt))
 
-    # Rule 1: Image isolation — NEVER mix old PDF context when handling an image
-    if fb_is_image:
-        doc_text = (fb if fb.startswith("DOCUMENT:") else f"DOCUMENT: image\n{fb}")[:_SMALL_PDF_CHAR_LIMIT]
+    # Rule 1: Media isolation — NEVER mix old PDF context when handling an image or video
+    if fb_type in ("image", "video"):
+        doc_text = (fb if fb.startswith("DOCUMENT:") else f"DOCUMENT: {fb_type}\n{fb}")[:_SMALL_PDF_CHAR_LIMIT]
         doc_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()[:16]
-        return doc_text, doc_hash, "image"
+        return doc_text, doc_hash, fb_type
 
     if doc_items:
-        latest_is_img = doc_items[-1][2]
-        use_image = asks_image or (latest_is_img and not asks_pdf)
-        if use_image:
-            img_items = [item for item in doc_items if item[2]]
+        latest_type = doc_items[-1][2]
+        if asks_video or (latest_type == "video" and not asks_image and not asks_pdf):
+            vid_items = [item for item in doc_items if item[2] == "video"]
+            if vid_items:
+                fn, txt, _ = vid_items[-1]
+                doc_text = f"DOCUMENT: {fn}\n{txt[:_SMALL_PDF_CHAR_LIMIT]}"
+                doc_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()[:16]
+                return doc_text, doc_hash, "video"
+
+        if asks_image or (latest_type == "image" and not asks_pdf):
+            img_items = [item for item in doc_items if item[2] == "image"]
             if img_items:
                 fn, txt, _ = img_items[-1]
                 doc_text = f"DOCUMENT: {fn}\n{txt[:_SMALL_PDF_CHAR_LIMIT]}"
                 doc_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()[:16]
                 return doc_text, doc_hash, "image"
 
-        non_img_items = [item for item in doc_items if not item[2]]
-        if non_img_items:
+        non_media_items = [item for item in doc_items if item[2] == "doc"]
+        if non_media_items:
             parts: List[str] = []
-            for fn, txt, _ in non_img_items[-2:]:
+            for fn, txt, _ in non_media_items[-2:]:
                 body = _format_selected_body(txt, fn, user_prompt)
                 parts.append(f"DOCUMENT: {fn}\n{body}")
             doc_text = "\n\n".join(parts)[:_SMALL_PDF_CHAR_LIMIT]
@@ -148,7 +214,7 @@ def get_doc_context_typed(
         body = _format_selected_body(fb, "attached", user_prompt)
         doc_text = (body if body.startswith("DOCUMENT:") else f"DOCUMENT: attached\n{body}")[:_SMALL_PDF_CHAR_LIMIT]
         doc_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()[:16]
-        cat = "image" if is_image_doc("", doc_text) else "doc"
+        cat = classify_doc_type("", doc_text)
         return doc_text, doc_hash, cat
 
     return "", "", "chat"
