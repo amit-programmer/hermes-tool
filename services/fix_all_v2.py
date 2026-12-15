@@ -21,7 +21,7 @@ Rules:
 3. Sawaal dobara mat likho, seedha jawab ya message likho.
 4. User ne jitne point mange hain utne hi do; ek baat/line sirf ek hi baar likho, kabhi repeat mat karo.
 5. Agar web data ya document diya hai: sirf matching facts use karo; agar web data prompt se match na kare to ignore kar do.
-6. Agar Context me [IMAGE FACTS], [VIDEO FACTS], ya [AUDIO FACTS] diya hai, to unhi facts se seedha jawab do; kabhi mat bolna ki 'image/video nahi hai'."""
+6. Agar Context me [IMAGE FACTS], [IMAGE FACTS JSON], [VIDEO FACTS], ya [AUDIO FACTS] diya hai: sirf unhi exact facts/positions (left/right/center)/colors/logos/arrows se seedha jawab do. Facts se bahar koi naam (AWS, MongoDB, Amit, etc.) mat jodo; agar detail missing ho to 'Image me mention nahi hai' bolo."""
 
 CODING_SYSTEM = """Tu Somi hai, coding expert.
 Rules:

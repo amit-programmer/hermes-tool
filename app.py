@@ -169,6 +169,16 @@ from services.doc_context import (
     split_attached_message,
 )
 from services.image_analyzer import analyze_image, make_media_thumbnail_b64
+from services.image_qa_guard import (
+    build_grounded_fallback_answer,
+    build_strict_image_regen_prompt,
+    check_missing_fact_question,
+    extract_facts_json_from_doc,
+    format_image_json_response,
+    is_image_code_build_request,
+    is_image_json_request,
+    validate_image_answer,
+)
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.web_both import (
     format_web_context,
@@ -572,6 +582,15 @@ async def generate_on_zerogpu(prompt_text: str, max_tokens: int = 500) -> str:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, generate_on_gpu_heavy, prompt_text, max_tokens)
 
+def _resolve_chat_intent(msg: str, cache_cat: str) -> str:
+    """Resolve 'coding' vs 'nontech' without letting diagram terms (database/json) hijack image Q&A."""
+    if cache_cat in ("image", "video"):
+        if is_image_code_build_request(msg):
+            return "coding"
+        return "nontech"
+    return "coding" if is_coding(msg) else "nontech"
+
+
 async def handle_chat(
     message: str,
     max_tokens: int = 128,
@@ -608,7 +627,7 @@ async def handle_chat(
     has_doc = bool(doc_text)
     is_media_ctx = cache_cat in ("image", "video")
     route = identify_message(msg, has_doc=has_doc)
-    want = "coding" if is_coding(msg) else "nontech"
+    want = _resolve_chat_intent(msg, cache_cat)
     skip_greeting = (want == "coding") or has_doc
 
     # 1. Fast-Path: Greeting (<1ms, intro only on first turn of a session; NEVER when coding or doc active)
@@ -646,6 +665,15 @@ async def handle_chat(
                 voice_hits = [p for p in projects if any(w in p.lower() for w in ("voice", "whisper", "audio", "speech"))]
                 if voice_hits:
                     return "Voice wala feature / project PDF me:\n" + "\n".join(f"- {v}" for v in voice_hits)
+
+    # 2C. Deterministic Image Facts JSON (Type 6) & Absent-Fact Guard (Type 8)
+    facts_json = extract_facts_json_from_doc(doc_text) if cache_cat == "image" else None
+    if cache_cat == "image":
+        if is_image_json_request(msg, doc_text):
+            return format_image_json_response(facts_json, doc_text)
+        missing_reply = check_missing_fact_question(msg, facts_json, doc_text)
+        if missing_reply:
+            return missing_reply
 
     # 3. Dual Router + Category-Isolated Full-Prompt Cache (chat/doc/image separated + doc_hash included)
     reason_txt = (feedback_reason or "").strip()
@@ -769,7 +797,7 @@ async def handle_chat(
 
                     try:
                         if is_media_ctx and needs_vision_model(gen_msg, doc_text):
-                            thumb_b64 = get_session_media_thumb(session_id)
+                            thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash)
                             logger.info("Escalating visual aesthetic/scene query lazily to Moondream2 Vision...")
                             used_vision_model = True
                             ans = await safe_dual_manager.generate_vision_safe(
@@ -786,6 +814,20 @@ async def handle_chat(
                                 history_text=history_text,
                                 doc_text=merged_doc,
                             )
+                            if cache_cat == "image" and ans:
+                                ok_facts, bad_words = validate_image_answer(ans, doc_text, msg)
+                                if not ok_facts:
+                                    logger.warning(f"[ImageGuard] Hallucinated entities {bad_words} outside facts; regenerating strictly...")
+                                    strict_p = build_strict_image_regen_prompt(gen_msg, doc_text, bad_words)
+                                    retry_ans = await safe_dual_manager.generate_nontech_v2(
+                                        strict_p,
+                                        max_tokens=effective_max,
+                                        history=[],
+                                        history_text="",
+                                        doc_text=merged_doc,
+                                    )
+                                    ok_retry, _ = validate_image_answer(retry_ans, doc_text, msg)
+                                    ans = retry_ans if (ok_retry and retry_ans) else build_grounded_fallback_answer(facts_json, doc_text, msg)
                     except Exception:
                         if web_res and web_res.get("answer"):
                             ans = web_res["answer"][:600]
@@ -879,7 +921,7 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
     )
     has_doc = bool(doc_text)
 
-    want_peek = "coding" if is_coding(clean_last_msg) else "nontech"
+    want_peek = _resolve_chat_intent(clean_last_msg, cache_cat)
     live_peek = (want_peek == "nontech") and (not has_doc) and needs_fresh_web(clean_last_msg)
     hist_list = format_history_for_route(
         [{"role": m.role, "content": m.content.strip().split("\nSources")[0].strip()} for m in req.messages[:-1] if m.content],
@@ -2243,7 +2285,8 @@ async def extract_file_endpoint(
                     size_kb=cached_res.get("size_kb", 0.0)
                 )
                 if cached_res.get("_thumbnail_b64"):
-                    save_session_media_thumb(session_id, cached_res["_thumbnail_b64"])
+                    d_txt_hash = hashlib.sha256(f"DOCUMENT: {filename}\n{ext_txt[:8000]}".encode("utf-8")).hexdigest()[:16]
+                    save_session_media_thumb(session_id, cached_res["_thumbnail_b64"], doc_hash=d_txt_hash)
                 d_type = classify_doc_type(filename, ext_txt)
                 background_tasks.add_task(neon_save_doc, session_id, content_hash, filename, ext_txt, d_type)
                 resp_cached["session_id"] = session_id
@@ -2266,7 +2309,8 @@ async def extract_file_endpoint(
                 size_kb=res.get("size_kb", 0.0)
             )
             if res.get("_thumbnail_b64"):
-                save_session_media_thumb(session_id, res["_thumbnail_b64"])
+                d_txt_hash = hashlib.sha256(f"DOCUMENT: {filename}\n{ext_txt[:8000]}".encode("utf-8")).hexdigest()[:16]
+                save_session_media_thumb(session_id, res["_thumbnail_b64"], doc_hash=d_txt_hash)
             d_type = classify_doc_type(filename, ext_txt)
             background_tasks.add_task(neon_save_doc, session_id, content_hash, filename, ext_txt, d_type)
             res["session_id"] = session_id

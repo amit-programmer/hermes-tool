@@ -933,6 +933,123 @@ def test_image_video_and_lazy_moondream_vision():
         if thumb_file.exists():
             thumb_file.unlink()
 
+
+def test_4layer_image_diagram_and_hallucination_guard():
+    import json
+    from PIL import Image
+
+    from services.image_analyzer import (
+        _cap_image_size,
+        _infer_relations_layer4,
+        _map_frameworks_layer3,
+        format_image_facts,
+    )
+    from services.image_qa_guard import (
+        build_grounded_fallback_answer,
+        check_missing_fact_question,
+        extract_facts_json_from_doc,
+        format_image_json_response,
+        is_image_code_build_request,
+        is_image_json_request,
+        validate_image_answer,
+    )
+    from services.doc_context import get_session_media_thumb, save_session_media_thumb
+    from pathlib import Path
+
+    # Rule F: Max resize <= 1024px
+    huge_img = Image.new("RGB", (2400, 1200), (240, 235, 220))
+    capped = _cap_image_size(huge_img)
+    assert max(capped.size) == 1024 and capped.size == (1024, 512)
+
+    # Layer 3 Logo Mapping + Layer 4 Diagram Relations on Backend Architecture items
+    positioned_items = [
+        {"text": "Backend", "pos": "top", "cx": 0.5, "cy": 0.1, "color": "orange"},
+        {"text": "Mobile app", "pos": "left", "cx": 0.18, "cy": 0.4, "color": "black"},
+        {"text": "Web app", "pos": "left", "cx": 0.18, "cy": 0.65, "color": "black"},
+        {"text": "Server", "pos": "center", "cx": 0.5, "cy": 0.5, "color": "black"},
+        {"text": "dj", "pos": "center", "cx": 0.45, "cy": 0.6, "color": "green"},
+        {"text": "JS", "pos": "center", "cx": 0.52, "cy": 0.6, "color": "green"},
+        {"text": "L", "pos": "center", "cx": 0.58, "cy": 0.6, "color": "red"},
+        {"text": "Database", "pos": "right", "cx": 0.82, "cy": 0.4, "color": "black"},
+        {"text": "Media storage", "pos": "right", "cx": 0.82, "cy": 0.65, "color": "black"},
+        {"text": "Daniel Diaz", "pos": "bottom-left", "cx": 0.15, "cy": 0.9, "color": "orange"},
+    ]
+    fws = _map_frameworks_layer3("Backend dj JS L Server Database", positioned_items)
+    assert "Django - dj green" in fws
+    assert "Node.js - JS green hexagon" in fws
+    assert "Laravel - red L" in fws
+
+    rel = _infer_relations_layer4(positioned_items)
+    assert rel["title"] == "Backend"
+    assert "Server -> Mobile app" in rel["arrows"]
+    assert "Server -> Database" in rel["arrows"]
+    assert "Daniel Diaz - bottom-left orange badge" == rel["credit"]
+
+    backend_facts = format_image_facts({
+        "text": "Backend | Mobile app | Web app | Server | dj | JS | L | Database | Media storage | Daniel Diaz",
+        "background": "beige (#F0EBD8)",
+        "text_color": "black (#000000)",
+        "top3_colors": "beige #F0EBD8 (78%), black #000000 (15%), orange #FF8000 (7%)",
+        "shape": "5 diagram boxes / nodes detected",
+        "font": "bold",
+        "positioned_labels": [f"{i['text']} - {i['pos']}" for i in positioned_items],
+        "frameworks": fws,
+        "arrows": rel["arrows"],
+        "facts_json": {
+            "title": rel["title"],
+            "labels": [i["text"] for i in positioned_items],
+            "positioned_labels": [f"{i['text']} - {i['pos']}" for i in positioned_items],
+            "clients": rel["clients"],
+            "server": rel["server"],
+            "frameworks": fws,
+            "storage": rel["storage"],
+            "credit": rel["credit"],
+            "arrows": rel["arrows"],
+            "background": "beige (#F0EBD8)",
+            "text_color": "black (#000000)",
+            "specific_db": "NOT MENTIONED",
+            "specific_cloud": "NOT MENTIONED",
+            "font_name": "NOT MENTIONED",
+        },
+    })
+    parsed_fj = extract_facts_json_from_doc(backend_facts)
+    assert parsed_fj and parsed_fj["specific_db"] == "NOT MENTIONED"
+
+    # Type 6 (JSON only), Type 7 (Code build), Type 8 (Absent fact refusal)
+    assert is_image_json_request("Is image ka JSON banao", backend_facts) is True
+    json_ans = format_image_json_response(parsed_fj, backend_facts)
+    assert json_ans.startswith("```json") and "Daniel Diaz" in json_ans
+    assert is_image_code_build_request("Is image me kaunsa database hai?") is False
+    assert is_image_code_build_request("Is logo jaisa HTML code banao") is True
+
+    missing_db = check_missing_fact_question("Is image me kaunsa database hai?", parsed_fj, backend_facts)
+    assert missing_db and "mention nahi hai" in missing_db
+    missing_cloud = check_missing_fact_question("Kya AWS use hua hai?", parsed_fj, backend_facts)
+    assert missing_cloud and "mention nahi hai" in missing_cloud
+
+    # Section E Validation: catches AWS, MongoDB, Amit, Deter; allows grounded Django/Database
+    ok_bad1, bad1 = validate_image_answer("Isme AWS aur MongoDB use hua hai.", backend_facts, "Cloud batao")
+    assert ok_bad1 is False and "AWS" in bad1 and "MongoDB" in [b.title() if len(b) > 4 else b for b in bad1] or "Mongodb" in bad1
+    ok_bad2, bad2 = validate_image_answer("Ye image Amit aur Deter ke liye hai.", backend_facts, "Author batao")
+    assert ok_bad2 is False and ("Amit" in bad2 or "Deter" in bad2)
+    ok_good, bad_good = validate_image_answer("Server center me hai aur Database right me hai. Frameworks Django, Node.js aur Laravel hain.", backend_facts, "Database aur frameworks batao")
+    assert ok_good is True and bad_good == []
+
+    fb_ans = build_grounded_fallback_answer(parsed_fj, backend_facts, "Arrow aur flow kya hai?")
+    assert "Server -> Database" in fb_ans
+
+    # Rule 5: doc_hash isolated thumbnail cache
+    sid_hash = "sess_hash_iso"
+    try:
+        save_session_media_thumb(sid_hash, "data:image/jpeg;base64,AAA", doc_hash="hash_dsa")
+        save_session_media_thumb(sid_hash, "data:image/jpeg;base64,BBB", doc_hash="hash_backend")
+        assert get_session_media_thumb(sid_hash, doc_hash="hash_dsa").endswith("AAA")
+        assert get_session_media_thumb(sid_hash, doc_hash="hash_backend").endswith("BBB")
+    finally:
+        for p in Path("./media_cache").glob(f"{sid_hash}*.thumb"):
+            p.unlink(missing_ok=True)
+
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -958,4 +1075,5 @@ if __name__ == '__main__':
     test_notes_and_feedback_learning()
     test_p0_to_p3_fixes()
     test_image_video_and_lazy_moondream_vision()
+    test_4layer_image_diagram_and_hallucination_guard()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

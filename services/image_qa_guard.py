@@ -1,0 +1,231 @@
+"""
+File: services/image_qa_guard.py
+Deterministic Routing, Missing-Fact Guard, and Post-Generation Validation
+for all 10 Image Question Types (Diagrams + Logos).
+Prevents off-facts hallucinations (e.g. AWS, MongoDB, Amit, Deter, Font names)
+and stops Python/HTML code from leaking into JSON or Diagram Q&A queries.
+"""
+import json
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+_JSON_BLOCK_RE = re.compile(
+    r"\[IMAGE FACTS JSON\]\s*(.*?)\s*\[/IMAGE FACTS JSON\]", re.DOTALL
+)
+
+_EXTERNAL_HALLUCINATION_TERMS = (
+    "aws", "amazon web services", "azure", "gcp", "google cloud",
+    "heroku", "vercel", "netlify", "digitalocean",
+    "mongodb", "postgresql", "postgres", "mysql", "sqlite",
+    "dynamodb", "cassandra", "oracle", "mariadb", "firebase", "supabase", "redis",
+    "kafka", "kubernetes", "docker", "nginx", "graphql",
+    "angular", "vue", "typescript", "spring boot",
+    "amit", "deter", "arial", "roboto", "helvetica", "times new roman",
+)
+
+# Common English/Hinglish prose words that naturally appear capitalized in answers
+_SAFE_PROSE_WORDS = {
+    "image", "facts", "json", "background", "text", "color", "colors", "shape",
+    "font", "bold", "thin", "regular", "left", "right", "center", "top", "bottom",
+    "middle", "side", "gap", "circle", "arc", "gol", "kata", "hua", "hissa",
+    "black", "white", "gray", "grey", "beige", "orange", "green", "red", "blue",
+    "yellow", "purple", "cyan", "server", "database", "storage", "media", "mobile",
+    "web", "app", "backend", "frontend", "client", "clients", "credit", "author",
+    "framework", "frameworks", "arrow", "arrows", "diagram", "logo", "icon",
+    "mention", "mentioned", "nahi", "haan", "yes", "not", "none", "only", "sirf",
+    "somi", "main", "ye", "yeh", "iska", "isme", "upar", "neeche", "beech",
+    "pehle", "baad", "aur", "hai", "hain", "tha", "the", "this", "that", "here",
+    "note", "hex", "rgb", "px", "css", "html", "svg", "code", "file", "answer",
+    "summary", "total", "title", "labels", "label", "design", "style", "clean",
+    "simple", "clear", "complete", "closed", "open", "specific", "generic",
+    "unknown", "data", "flow", "node", "nodes", "box", "boxes",
+    "django", "laravel", "fastapi", "flask", "python", "react", "javascript",
+}
+
+
+def extract_facts_json_from_doc(doc_text: str) -> Optional[Dict[str, Any]]:
+    """Parse canonical [IMAGE FACTS JSON] block out of active doc_text."""
+    if not doc_text:
+        return None
+    m = _JSON_BLOCK_RE.search(doc_text)
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(1).strip())
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def is_image_json_request(prompt: str, doc_text: str = "") -> bool:
+    """
+    Type 6: User asks for JSON representation of the image ('JSON banao', 'JSON do').
+    Must return pure Facts JSON, NOT Python/Flask code.
+    """
+    p = (prompt or "").lower()
+    if "json" not in p:
+        return False
+    # Only treat as non-image coding if explicitly asking for a web server/endpoint
+    if any(k in p for k in ("express", "fastapi", "flask", "api endpoint", "route banao", "python script")):
+        return False
+    return bool(
+        any(
+            marker in (doc_text or "")
+            for marker in ("[IMAGE FACTS]", "IMAGE ANALYSIS", "[IMAGE FACTS JSON]", "Image Document:")
+        )
+    )
+
+
+def is_image_code_build_request(prompt: str) -> bool:
+    """
+    Type 7: True ONLY when user explicitly asks to write code/HTML/CSS/SVG matching the image.
+    Diagram questions mentioning 'database', 'server', 'json', 'backend' MUST stay False -> Qwen Q&A.
+    """
+    p = (prompt or "").lower()
+    explicit_build_terms = (
+        "html",
+        "css",
+        "svg",
+        "code banao",
+        "code do",
+        "code likho",
+        "give code",
+        "write code",
+        "build component",
+        "react component",
+        "is jaisa",
+        "replicate",
+        "webpage banao",
+        "page banao",
+        "python code",
+        "js code",
+    )
+    if any(t in p for t in explicit_build_terms):
+        return True
+    if ("code" in p or "html" in p or "script" in p) and any(
+        verb in p for verb in ("banao", "likho", "create", "generate", "make", "build", "write")
+    ):
+        return True
+    return False
+
+
+def format_image_json_response(facts_json: Optional[Dict[str, Any]], doc_text: str) -> str:
+    """Type 6 deterministic answer: return ONLY clean ```json ... ``` from extracted image facts."""
+    if facts_json:
+        return "```json\n" + json.dumps(facts_json, ensure_ascii=False, indent=2) + "\n```"
+    fallback = {"raw_facts": (doc_text or "")[:1200]}
+    return "```json\n" + json.dumps(fallback, ensure_ascii=False, indent=2) + "\n```"
+
+
+def check_missing_fact_question(
+    prompt: str, facts_json: Optional[Dict[str, Any]], doc_text: str = ""
+) -> Optional[str]:
+    """
+    Type 8: Deterministically refuse to hallucinate unmentioned details
+    (specific DB, specific cloud, font name) when absent from extracted image facts.
+    """
+    p = (prompt or "").lower()
+    if is_image_code_build_request(p) or is_image_json_request(p, doc_text):
+        return None
+    fj = facts_json or {}
+    doc_low = (doc_text or "").lower()
+
+    if any(k in p for k in ("kaunsa db", "kaunsa database", "which db", "which database", "specific db", "database ka naam", "db name")):
+        spec_db = fj.get("specific_db", "NOT MENTIONED")
+        if spec_db == "NOT MENTIONED":
+            return "Image me specific database ka naam mention nahi hai (sirf generic 'Database' likha hai)."
+
+    if any(k in p for k in ("kaunsa cloud", "which cloud", "cloud provider", "aws", "azure", "gcp")):
+        spec_cloud = fj.get("specific_cloud", "NOT MENTIONED")
+        if spec_cloud == "NOT MENTIONED" and not any(c in doc_low for c in ("aws", "azure", "gcp")):
+            return "Image me koi cloud provider (AWS/Azure/GCP) mention nahi hai."
+
+    if any(k in p for k in ("font ka naam", "font name", "which font", "kaunsa font")):
+        font_name = fj.get("font_name", "NOT MENTIONED")
+        if font_name == "NOT MENTIONED":
+            weight = fj.get("font", "unknown")
+            return f"Image me exact font family ka naam mention nahi hai (visual weight: {weight})."
+
+    return None
+
+
+def validate_image_answer(
+    answer: str, doc_text: str, user_prompt: str
+) -> Tuple[bool, List[str]]:
+    """
+    Section E Validation: check that entity/tech/proper nouns in answer actually appear
+    in extracted image facts or user prompt. Returns (is_valid, bad_words).
+    """
+    ans = (answer or "").strip()
+    if not ans:
+        return True, []
+
+    grounded_corpus = f"{doc_text or ''}\n{user_prompt or ''}".lower()
+    ans_low = ans.lower()
+    bad_words: List[str] = []
+
+    # 1. Catch known hallucinated external tech/cloud/DB/person terms absent from facts
+    for term in _EXTERNAL_HALLUCINATION_TERMS:
+        if re.search(rf"\b{re.escape(term)}\b", ans_low):
+            if not re.search(rf"\b{re.escape(term)}\b", grounded_corpus):
+                # Allow clean explicit negation ("AWS mention nahi hai")
+                neg_pat = rf"{re.escape(term)}[^.\n]{{0,35}}(?:nahi hai|not mentioned|missing|nahi diya)"
+                if not re.search(neg_pat, ans_low):
+                    bad_words.append(term.upper() if len(term) <= 4 else term.title())
+
+    # 2. Catch unfamiliar capitalized proper nouns / acronyms absent from facts & prose whitelist
+    for tok in re.findall(r"\b(?:[A-Z][a-zA-Z]{2,}|[A-Z]{2,})\b", ans):
+        low = tok.lower()
+        if low in _SAFE_PROSE_WORDS:
+            continue
+        if low in grounded_corpus:
+            continue
+        if tok not in bad_words:
+            bad_words.append(tok)
+
+    return len(bad_words) == 0, bad_words
+
+
+def build_strict_image_regen_prompt(
+    user_prompt: str, doc_text: str, bad_words: List[str]
+) -> str:
+    """Build strict anti-hallucination retry prompt when Section E validation flags ungrounded words."""
+    banned = ", ".join(bad_words[:8])
+    return (
+        f"{user_prompt}\n\n"
+        f"[STRICT FACTS RULE: Answer ONLY using [IMAGE FACTS] / [IMAGE FACTS JSON]. "
+        f"NEVER mention or guess outside words like: {banned}. "
+        f"If the asked detail is missing from facts, reply concisely: 'Image me mention nahi hai'.]"
+    )
+
+
+def build_grounded_fallback_answer(
+    facts_json: Optional[Dict[str, Any]], doc_text: str, user_prompt: str
+) -> str:
+    """Deterministic facts-only answer used if LLM still hallucinates after retry."""
+    fj = facts_json or extract_facts_json_from_doc(doc_text)
+    if not fj:
+        return "Image me sirf yehi extracted facts available hain:\n" + (doc_text or "")[:600]
+
+    p = (user_prompt or "").lower()
+    if any(k in p for k in ("color", "colour", "rang", "background")):
+        return f"Background: {fj.get('background', 'unknown')}, Text color: {fj.get('text_color', 'unknown')}."
+    if any(k in p for k in ("shape", "circle", "gol", "kata", "left", "right")):
+        pos = ", ".join(fj.get("positioned_labels") or [])
+        return f"Shape: {fj.get('shape', 'unknown')}" + (f" | Positions: {pos}" if pos else "")
+    if any(k in p for k in ("arrow", "flow", "connect", "juda")):
+        arrows = fj.get("arrows") or []
+        return ("Arrows / relations: " + ", ".join(arrows)) if arrows else "Image me clear arrows mention nahi hain."
+    if any(k in p for k in ("framework", "logo", "brand")):
+        fws = fj.get("frameworks") or []
+        return ("Frameworks / logos: " + ", ".join(fws)) if fws else "Image me koi specific framework logo mention nahi hai."
+
+    labels = ", ".join(fj.get("labels") or []) or "koi text nahi"
+    parts = [
+        f"Labels: {labels}",
+        f"Background: {fj.get('background', 'unknown')}, Text color: {fj.get('text_color', 'unknown')}",
+        f"Shape: {fj.get('shape', 'unknown')}",
+    ]
+    if fj.get("arrows"):
+        parts.append("Relations: " + ", ".join(fj["arrows"]))
+    return " | ".join(parts)

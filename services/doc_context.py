@@ -41,7 +41,13 @@ def is_image_doc(filename: str = "", content: str = "") -> bool:
     if fn.endswith(_IMAGE_EXTS):
         return True
     c = content or ""
-    return "[IMAGE FACTS]" in c or "IMAGE ANALYSIS" in c or "Image (" in c[:200] or "Image Document:" in c[:200]
+    return (
+        "[IMAGE FACTS]" in c
+        or "[IMAGE FACTS JSON]" in c
+        or "IMAGE ANALYSIS" in c
+        or "Image (" in c[:200]
+        or "Image Document:" in c[:200]
+    )
 
 
 def is_video_doc(filename: str = "", content: str = "") -> bool:
@@ -62,35 +68,43 @@ def classify_doc_type(filename: str = "", content: str = "") -> str:
     return "doc"
 
 
-def save_session_media_thumb(session_id: Optional[str], data_uri: str) -> None:
-    """Persist compact 384px JPEG base64 thumbnail on disk by session_id for lazy vision escalation."""
+def save_session_media_thumb(
+    session_id: Optional[str], data_uri: str, doc_hash: str = ""
+) -> None:
+    """Persist compact 384px JPEG thumbnail keyed by (session_id, doc_hash) and session_id."""
     if not session_id or not data_uri or not data_uri.startswith("data:image/"):
         return
     safe_sid = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_id)[:80]
+    safe_dh = re.sub(r"[^a-zA-Z0-9_.-]", "_", doc_hash or "")[:32]
+    names = ([f"{safe_sid}__{safe_dh}.thumb"] if safe_dh else []) + [f"{safe_sid}.thumb"]
     for cache_dir in (_MEDIA_CACHE_DIR, os.path.abspath("./media_cache")):
         try:
             os.makedirs(cache_dir, exist_ok=True)
-            path = os.path.join(cache_dir, f"{safe_sid}.thumb")
-            with open(path, "w", encoding="ascii") as fh:
-                fh.write(data_uri)
+            for fname in names:
+                path = os.path.join(cache_dir, fname)
+                with open(path, "w", encoding="ascii") as fh:
+                    fh.write(data_uri)
             return
         except Exception:
             continue
 
 
-def get_session_media_thumb(session_id: Optional[str]) -> str:
-    """Load saved 384px preview data URI for lazy vision escalation, or '' if absent."""
+def get_session_media_thumb(session_id: Optional[str], doc_hash: str = "") -> str:
+    """Load saved 384px preview data URI preferring exact (session_id, doc_hash), or '' if absent."""
     if not session_id:
         return ""
     safe_sid = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_id)[:80]
+    safe_dh = re.sub(r"[^a-zA-Z0-9_.-]", "_", doc_hash or "")[:32]
+    names = ([f"{safe_sid}__{safe_dh}.thumb"] if safe_dh else []) + [f"{safe_sid}.thumb"]
     for cache_dir in (_MEDIA_CACHE_DIR, os.path.abspath("./media_cache")):
-        try:
-            path = os.path.join(cache_dir, f"{safe_sid}.thumb")
-            if os.path.exists(path):
-                with open(path, "r", encoding="ascii") as fh:
-                    return fh.read().strip()
-        except Exception:
-            continue
+        for fname in names:
+            try:
+                path = os.path.join(cache_dir, fname)
+                if os.path.exists(path):
+                    with open(path, "r", encoding="ascii") as fh:
+                        return fh.read().strip()
+            except Exception:
+                continue
     return ""
 
 
