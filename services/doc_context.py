@@ -36,11 +36,13 @@ _ATTACHED_WRAPPER_RE = re.compile(
 
 
 def is_image_doc(filename: str = "", content: str = "") -> bool:
-    """Return True if attachment is an image or image OCR analysis block."""
+    """Return True if attachment is an image or image OCR/Universal analysis block."""
     fn = (filename or "").strip().lower()
     if fn.endswith(_IMAGE_EXTS):
         return True
     c = content or ""
+    if '"file_type": "image"' in c:
+        return True
     return (
         "[IMAGE FACTS]" in c
         or "[IMAGE FACTS JSON]" in c
@@ -51,12 +53,14 @@ def is_image_doc(filename: str = "", content: str = "") -> bool:
 
 
 def is_video_doc(filename: str = "", content: str = "") -> bool:
-    """Return True if attachment is a video or [VIDEO FACTS] block."""
+    """Return True if attachment is a video/audio media doc or [VIDEO FACTS] block."""
     fn = (filename or "").strip().lower()
-    if fn.endswith(_VIDEO_EXTS):
+    if fn.endswith(_VIDEO_EXTS) or fn.endswith((".mp3", ".wav", ".m4a", ".ogg", ".flac")):
         return True
     c = content or ""
-    return "[VIDEO FACTS]" in c or "Video File:" in c[:200]
+    if '"file_type": "video"' in c or '"file_type": "audio"' in c:
+        return True
+    return "[VIDEO FACTS]" in c or "[AUDIO FACTS]" in c or "Video File:" in c[:200]
 
 
 def classify_doc_type(filename: str = "", content: str = "") -> str:

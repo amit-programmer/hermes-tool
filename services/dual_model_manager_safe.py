@@ -59,8 +59,9 @@ from services.universal_code_templates import get_template
 
 NONTECH_MAX_TOKENS = 300
 CODING_MAX_TOKENS = 800
-VISION_MAX_TOKENS = 256
-VISION_N_CTX = 2048
+VISION_MAX_TOKENS = 512
+VISION_N_CTX = 4096
+VISION_TIMEOUT_SEC = float(os.getenv("VISION_TIMEOUT_SEC", "90"))
 VISION_IDLE_UNLOAD_SEC = float(os.getenv("VISION_IDLE_UNLOAD_SEC", "60"))
 CODING_REPEAT_PENALTY = 1.05
 NONTECH_REPEAT_PENALTY = 1.15
@@ -79,23 +80,25 @@ MODELS = {
         "qwen2.5-1.5b-instruct-q4_k_m.gguf",
     ),
     "vision": (
-        os.getenv("MOONDREAM_REPO", "corono1/moondream2-2b-q4_k_m-gguf"),
-        os.getenv("MOONDREAM_FILE", "moondream2-text-model-q4_k_m.gguf"),
+        os.getenv("QWEN2VL_REPO", "bartowski/Qwen2-VL-2B-Instruct-GGUF"),
+        os.getenv("QWEN2VL_FILE", "Qwen2-VL-2B-Instruct-Q4_K_M.gguf"),
     ),
 }
 
 VISION_MMPROJ = (
-    os.getenv("MOONDREAM_MMPROJ_REPO", "moondream/moondream2-gguf"),
-    os.getenv("MOONDREAM_MMPROJ_FILE", "moondream2-mmproj-f16.gguf"),
+    os.getenv("QWEN2VL_MMPROJ_REPO", "bartowski/Qwen2-VL-2B-Instruct-GGUF"),
+    os.getenv("QWEN2VL_MMPROJ_FILE", "mmproj-Qwen2-VL-2B-Instruct-f16.gguf"),
 )
 
 
 def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
     """
-    Lazy vision gate: returns True ONLY when image/video context is active AND the question
-    requires visual aesthetics/mood/expression/design judgment that OCR+color+shape cannot answer.
+    Lazy vision gate: if Deep Universal Media JSON is already ingested, Qwen 1.5B answers all
+    follow-up prompts in 1-3s without reloading vision. Only escalate on un-ingested legacy docs.
     """
     doc = doc_text or ""
+    if "[UNIVERSAL MEDIA JSON]" in doc:
+        return False
     is_media = any(
         marker in doc
         for marker in ("[IMAGE FACTS]", "IMAGE ANALYSIS", "[VIDEO FACTS]", "Image Document:", "Video File:")
@@ -104,7 +107,6 @@ def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
         return False
 
     p = (user_prompt or "").lower()
-    # Factual OCR/color/shape/audio queries stay fast (2-4s) on Qwen + extracted facts
     aesthetic_or_scene_triggers = (
         "kaisa lag raha",
         "kaise lag raha",
@@ -130,7 +132,6 @@ def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
     if any(k in p for k in aesthetic_or_scene_triggers):
         return True
 
-    # If OCR & shape detection both returned nothing, allow lazy vision fallback for general visual questions
     ocr_empty = ("koi text nahi mila" in doc) and ("no circle detected" in doc)
     if ocr_empty and any(k in p for k in ("kya dikh raha", "kya hai isme", "image me kya", "photo me kya")):
         return True
@@ -310,9 +311,17 @@ class DualModelManagerSafe:
         self._last_vision_used_at: float = 0.0
         self._vision_unload_task: Optional[asyncio.Task] = None
         self._gen_lock: Optional[asyncio.Lock] = None
+        self._vision_sem: Optional[asyncio.Semaphore] = None
         self._thread_lock = threading.RLock()
         self._swapping: bool = False
         self._active_ops: int = 0
+
+    @property
+    def vision_semaphore(self) -> asyncio.Semaphore:
+        """Rule 4: Queue max 1 concurrent vision ingest job to protect Space RAM."""
+        if self._vision_sem is None:
+            self._vision_sem = asyncio.Semaphore(1)
+        return self._vision_sem
 
     @property
     def gen_lock(self) -> asyncio.Lock:
@@ -400,17 +409,27 @@ class DualModelManagerSafe:
                 threads = int(os.getenv("CPU_THREADS", "2"))
                 threads_batch = int(os.getenv("CPU_THREADS_BATCH", "4"))
                 if want_norm == "vision":
-                    from llama_cpp.llama_chat_format import MoondreamChatHandler
+                    import importlib
 
+                    lcf = importlib.import_module("llama_cpp.llama_chat_format")
+                    handler_cls = (
+                        getattr(lcf, "Qwen25VLChatHandler", None)
+                        or getattr(lcf, "Qwen2VLChatHandler", None)
+                        or getattr(lcf, "Llava15ChatHandler", None)
+                    )
+                    if handler_cls is None:
+                        raise RuntimeError("No Qwen2VL/Llava multimodal chat handler found in llama_cpp")
                     mmproj_path = self._get_vision_mmproj_path()
-                    self._vision_chat_handler = MoondreamChatHandler(clip_model_path=mmproj_path)
+                    self._vision_chat_handler = handler_cls(clip_model_path=mmproj_path)
+                    # Rule 1 & CPU safe limits: n_ctx=4096, n_threads=2, n_gpu_layers=0 (CPU only)
                     self.current = Llama(
                         model_path=path,
                         chat_handler=self._vision_chat_handler,
                         n_ctx=VISION_N_CTX,
-                        n_threads=threads,
+                        n_threads=2,
                         n_threads_batch=threads_batch,
                         n_batch=256,
+                        n_gpu_layers=0,
                         use_mmap=True,
                         use_mlock=False,
                         verbose=False,
@@ -817,7 +836,7 @@ class DualModelManagerSafe:
                 self._active_ops = max(0, self._active_ops - 1)
 
     async def unload_if_vision_idle(self) -> bool:
-        """Auto-unload Moondream2 if idle >= VISION_IDLE_UNLOAD_SEC (default 60s) to free RAM for chat."""
+        """Auto-unload Qwen2-VL-2B if idle >= VISION_IDLE_UNLOAD_SEC (default 60s) to free RAM for chat."""
         if self.current_type != "vision" or self.is_busy:
             return False
         idle_for = time.time() - (self._last_vision_used_at or 0.0)
@@ -829,8 +848,74 @@ class DualModelManagerSafe:
             if (time.time() - (self._last_vision_used_at or 0.0)) < VISION_IDLE_UNLOAD_SEC:
                 return False
             await asyncio.to_thread(self._unload_current_sync)
-            logger.info("[VisionAutoUnload] Unloaded Moondream2 after 60s idle.")
+            logger.info("[VisionAutoUnload] Unloaded Qwen2-VL-2B after 60s idle.")
             return True
+
+    async def ingest_vision_once(
+        self,
+        image_data_urls: List[str],
+        ingest_prompt: str,
+        max_tokens: int = VISION_MAX_TOKENS,
+        timeout_sec: float = VISION_TIMEOUT_SEC,
+    ) -> dict:
+        """
+        Deep Ingest once with Qwen2-VL-2B under all 6 CPU rules:
+        1) Single-slot swap (unloads chat/coding before loading vision)
+        2) Lazy load on upload only -> unloads IMMEDIATELY in finally block
+        3) Caller passes <=1024px normalized image data URIs
+        4) Max 1 concurrent vision job via vision_semaphore
+        5) Hash caching handled upstream in extract endpoint/Neon
+        6) 90s timeout -> returns {'ok': False, 'timed_out': True, 'error': 'try again with smaller file'}
+        """
+        urls = [u for u in (image_data_urls or []) if u][:6]
+        if not urls:
+            return {"ok": False, "timed_out": False, "text": "", "error": "no_images"}
+
+        async with self.vision_semaphore:
+            try:
+                async def _run_job() -> str:
+                    async with self.gen_lock:
+                        self._active_ops += 1
+                        try:
+                            llm = await asyncio.to_thread(self._load_sync, "vision", False)
+                            content_blocks = [
+                                {"type": "image_url", "image_url": {"url": u}} for u in urls
+                            ]
+                            content_blocks.append({"type": "text", "text": ingest_prompt})
+                            res = await asyncio.to_thread(
+                                llm.create_chat_completion,
+                                messages=[{"role": "user", "content": content_blocks}],
+                                max_tokens=min(int(max_tokens or VISION_MAX_TOKENS), VISION_MAX_TOKENS),
+                                temperature=0.1,
+                            )
+                            self._last_vision_used_at = time.time()
+                            return (res["choices"][0]["message"].get("content") or "").strip()
+                        finally:
+                            # Rule 2: Kaam khatam hote hi vision model RAM se unload karo
+                            await asyncio.to_thread(self._unload_current_sync)
+                            self._active_ops = max(0, self._active_ops - 1)
+
+                txt = await asyncio.wait_for(_run_job(), timeout=float(timeout_sec or VISION_TIMEOUT_SEC))
+                return {"ok": bool(txt), "timed_out": False, "text": txt, "error": ""}
+            except asyncio.TimeoutError:
+                logger.warning(f"[VisionTimeout] Qwen2-VL-2B exceeded {timeout_sec}s; forcing unload.")
+                try:
+                    await asyncio.to_thread(self._unload_current_sync)
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "timed_out": True,
+                    "text": "",
+                    "error": "Vision analysis timed out (>90s) - try again with smaller file",
+                }
+            except Exception as err:
+                logger.warning(f"[VisionIngestFallback] Qwen2-VL-2B unavailable/failed ({err}); using OCR+Color+Shape baseline.")
+                try:
+                    await asyncio.to_thread(self._unload_current_sync)
+                except Exception:
+                    pass
+                return {"ok": False, "timed_out": False, "text": "", "error": str(err)}
 
     def _schedule_vision_unload(self) -> None:
         """Reset 60s idle timer after each vision inference."""
@@ -860,42 +945,21 @@ class DualModelManagerSafe:
         max_tokens: int = VISION_MAX_TOKENS,
     ) -> str:
         """
-        Lazy Moondream2 multimodal completion (n_ctx=2048, single-slot swap + 60s auto-unload).
-        Falls back cleanly to Qwen + extracted OCR/color/shape facts if image preview/vision model unavailable.
+        Lazy Qwen2-VL-2B multimodal completion (n_ctx=4096, n_threads=2, n_gpu_layers=0, 90s timeout).
+        Falls back cleanly to Qwen 1.5B + extracted facts if vision unavailable or timed out.
         """
         if not image_data_url:
             return await self.generate_nontech_v2(prompt, doc_text=doc_facts)
-        try:
-            async with self.gen_lock:
-                self._active_ops += 1
-                try:
-                    llm = await asyncio.to_thread(self._load_sync, "vision", False)
-                    vision_prompt = (
-                        f"Answer concisely in clear Hinglish/English based on the image.\nQuestion: {prompt}"
-                    )
-                    res = await asyncio.to_thread(
-                        llm.create_chat_completion,
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "image_url", "image_url": {"url": image_data_url}},
-                                    {"type": "text", "text": vision_prompt},
-                                ],
-                            }
-                        ],
-                        max_tokens=min(int(max_tokens or VISION_MAX_TOKENS), VISION_MAX_TOKENS),
-                        temperature=0.2,
-                    )
-                    self._last_vision_used_at = time.time()
-                    ans = (res["choices"][0]["message"].get("content") or "").strip()
-                    if ans:
-                        self._schedule_vision_unload()
-                        return ans
-                finally:
-                    self._active_ops = max(0, self._active_ops - 1)
-        except Exception as err:
-            logger.warning(f"[VisionFallback] Moondream2 unavailable/failed ({err}); falling back to Qwen + extracted facts.")
+        res = await self.ingest_vision_once(
+            [image_data_url],
+            f"Answer concisely in clear Hinglish/English based on the image.\nQuestion: {prompt}",
+            max_tokens=min(int(max_tokens or 256), VISION_MAX_TOKENS),
+            timeout_sec=VISION_TIMEOUT_SEC,
+        )
+        if res.get("ok") and res.get("text"):
+            return res["text"]
+        if res.get("timed_out"):
+            return "Vision analysis timed out (>90s) - try again with smaller file.\n\n" + await self.generate_nontech_v2(prompt, doc_text=doc_facts)
         return await self.generate_nontech_v2(prompt, doc_text=doc_facts)
 
     def _warm_sync(self, want: str) -> bool:
@@ -932,6 +996,8 @@ __all__ = [
     "MODEL_DIR",
     "MODELS",
     "VISION_MMPROJ",
+    "VISION_N_CTX",
+    "VISION_TIMEOUT_SEC",
     "VISION_IDLE_UNLOAD_SEC",
     "needs_vision_model",
     "DualModelManagerSafe",

@@ -67,25 +67,47 @@ def _get_whisper_model():
         return _whisper_model
 
 
-def _transcribe_wav_or_audio_file(audio_path: str) -> str:
-    """Run Whisper-Tiny transcription on an audio file path."""
+def _transcribe_detailed(audio_path: str) -> Dict[str, Any]:
+    """Run Whisper-Tiny transcription returning transcript, language, and timestamped segments."""
     model = _get_whisper_model()
     if model is None or not audio_path or not os.path.exists(audio_path):
-        return ""
+        return {"transcript": "", "language": "unknown", "segments": []}
     try:
-        segments, _info = model.transcribe(audio_path, beam_size=1, vad_filter=True)
-        parts = [seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()]
-        return " ".join(parts).strip()[:4000]
+        raw_segs, info = model.transcribe(audio_path, beam_size=1, vad_filter=True)
+        segs_out = []
+        parts = []
+        for seg in raw_segs:
+            txt = (getattr(seg, "text", "") or "").strip()
+            if txt:
+                parts.append(txt)
+                segs_out.append(
+                    {
+                        "start": round(float(getattr(seg, "start", 0.0)), 1),
+                        "end": round(float(getattr(seg, "end", 0.0)), 1),
+                        "text": txt,
+                    }
+                )
+        lang = getattr(info, "language", "unknown") or "unknown"
+        return {
+            "transcript": " ".join(parts).strip()[:4000],
+            "language": lang,
+            "segments": segs_out[:40],
+        }
     except Exception as err:
         logger.warning(f"Whisper transcription warning: {err}")
-        return ""
+        return {"transcript": "", "language": "unknown", "segments": []}
 
 
-def _extract_audio_transcript(video_path: str) -> Tuple[str, str]:
+def _transcribe_wav_or_audio_file(audio_path: str) -> str:
+    """Backward-compatible wrapper returning plain transcript text."""
+    return _transcribe_detailed(audio_path)["transcript"]
+
+
+def _extract_audio_details(video_path: str) -> Tuple[str, str, str, List[Dict[str, Any]]]:
     """Extract up to 60s mono 16kHz WAV with ffmpeg and transcribe via Whisper-Tiny."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
-        return "", "ffmpeg missing"
+        return "", "ffmpeg missing", "unknown", []
 
     wav_path = None
     try:
@@ -107,18 +129,24 @@ def _extract_audio_transcript(video_path: str) -> Tuple[str, str]:
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         if proc.returncode != 0 or not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1000:
-            return "", "no audio track"
-        transcript = _transcribe_wav_or_audio_file(wav_path)
-        return transcript, ("transcribed" if transcript else "no speech detected")
+            return "", "no audio track", "unknown", []
+        det = _transcribe_detailed(wav_path)
+        tr = det["transcript"]
+        return tr, ("transcribed" if tr else "no speech detected"), det["language"], det["segments"]
     except Exception as err:
         logger.warning(f"Audio extract failed: {err}")
-        return "", f"audio extract error: {err}"
+        return "", f"audio extract error: {err}", "unknown", []
     finally:
         if wav_path and os.path.exists(wav_path):
             try:
                 os.unlink(wav_path)
             except OSError:
                 pass
+
+
+def _extract_audio_transcript(video_path: str) -> Tuple[str, str]:
+    tr, st, _, _ = _extract_audio_details(video_path)
+    return tr, st
 
 
 def _resize_pil_max_dim(pil_img: Image.Image, max_dim: int = FRAME_MAX_DIM) -> Image.Image:
@@ -170,9 +198,10 @@ def _sample_video_frames(video_path: str) -> Tuple[List[Dict[str, Any]], float, 
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             pil_frame = _resize_pil_max_dim(Image.fromarray(rgb), FRAME_MAX_DIM)
             facts = analyze_image_pil_and_bgr(pil_frame, bgr)
-            frames_out.append({"index": idx, "time_s": ts, "facts": facts})
+            thumb_uri = make_media_thumbnail_b64(pil_frame, max_dim=FRAME_MAX_DIM)
+            frames_out.append({"index": idx, "time_s": ts, "facts": facts, "thumb_b64": thumb_uri})
             if (idx - 1) == rep_idx or not rep_thumb_b64:
-                rep_thumb_b64 = make_media_thumbnail_b64(pil_frame, max_dim=FRAME_MAX_DIM)
+                rep_thumb_b64 = thumb_uri
     finally:
         cap.release()
 
@@ -192,13 +221,13 @@ def analyze_video_file(video_path: str, filename: str = "video.mp4") -> Dict[str
             "thumbnail_b64": "",
         }
 
-    transcript, audio_status = _extract_audio_transcript(video_path)
+    transcript, audio_status, audio_lang, audio_segments = _extract_audio_details(video_path)
     frame_records, duration_sec, rep_thumb_b64 = _sample_video_frames(video_path)
 
     lines = [
         "[VIDEO FACTS]",
         f"filename: {filename} | duration: {duration_sec}s (capped 60s) | frames sampled: {len(frame_records)} (max {FRAME_MAX_DIM}px)",
-        f"audio text: {transcript or audio_status}",
+        f"audio text ({audio_lang}): {transcript or audio_status}",
     ]
     for rec in frame_records:
         f = rec["facts"]
@@ -221,7 +250,12 @@ def analyze_video_file(video_path: str, filename: str = "video.mp4") -> Dict[str
             "duration_sec": duration_sec,
             "frames_sampled": len(frame_records),
             "audio_status": audio_status,
+            "audio_language": audio_lang,
         },
+        "transcript": transcript,
+        "audio_language": audio_lang,
+        "segments": audio_segments,
+        "frame_records": frame_records,
         "thumbnail_b64": rep_thumb_b64,
     }
 
@@ -275,16 +309,21 @@ def analyze_audio_bytes(file_bytes: bytes, filename: str = "audio.mp3") -> Dict[
         else:
             src = tmp_path
 
-        transcript = _transcribe_wav_or_audio_file(src)
+        det = _transcribe_detailed(src)
+        transcript = det["transcript"]
         txt = (
             "[AUDIO FACTS]\n"
             f"filename: {filename}\n"
+            f"language: {det['language']}\n"
             f"audio text: {transcript or 'audio transcription unavailable / no speech detected'}"
         )
         return {
             "extracted_text": txt,
-            "summary": f"Audio ({filename}, {len(file_bytes) // 1024} KB)",
-            "metadata": {"media_type": "Audio", "transcribed": bool(transcript)},
+            "summary": f"Audio ({filename}, {len(file_bytes) // 1024} KB, lang={det['language']})",
+            "transcript": transcript,
+            "language": det["language"],
+            "segments": det["segments"],
+            "metadata": {"media_type": "Audio", "transcribed": bool(transcript), "language": det["language"]},
         }
     finally:
         for p in (tmp_path, wav_path):

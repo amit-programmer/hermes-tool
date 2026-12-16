@@ -149,6 +149,7 @@ from services.fix_all_v2 import (
 )
 from services.fix_cutoff_speed_quality import resolve_max_tokens
 from services.neon_db import (
+    get_doc_by_hash as neon_get_doc_by_hash,
     get_history as neon_get_history,
     get_stats as neon_get_stats,
     init_db as neon_init_db,
@@ -180,6 +181,11 @@ from services.image_qa_guard import (
     validate_image_answer,
 )
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
+from services.universal_ingest import (
+    ingest_audio_bytes,
+    ingest_image_bytes,
+    ingest_video_bytes,
+)
 from services.web_both import (
     format_web_context,
     format_web_sources,
@@ -666,11 +672,11 @@ async def handle_chat(
                 if voice_hits:
                     return "Voice wala feature / project PDF me:\n" + "\n".join(f"- {v}" for v in voice_hits)
 
-    # 2C. Deterministic Image Facts JSON (Type 6) & Absent-Fact Guard (Type 8)
-    facts_json = extract_facts_json_from_doc(doc_text) if cache_cat == "image" else None
+    # 2C. Deterministic Media / Image Facts JSON (Type 6) & Absent-Fact Guard (Type 8)
+    facts_json = extract_facts_json_from_doc(doc_text) if has_doc else None
+    if has_doc and is_image_json_request(msg, doc_text):
+        return format_image_json_response(facts_json, doc_text)
     if cache_cat == "image":
-        if is_image_json_request(msg, doc_text):
-            return format_image_json_response(facts_json, doc_text)
         missing_reply = check_missing_fact_question(msg, facts_json, doc_text)
         if missing_reply:
             return missing_reply
@@ -2236,6 +2242,44 @@ def extract_content_from_file(filename: str, file_bytes: bytes) -> dict:
         result["summary"] = f"File error: {str(e)}"
         return result
 
+async def extract_content_from_file_async(filename: str, file_bytes: bytes) -> dict:
+    """
+    Async Deep Ingest wrapper:
+    - Images -> <=1024px + Qwen2-VL-2B single-slot deep ingest (unloads immediately) + 4-layer baseline
+    - Audio -> Whisper-Tiny transcript + segments -> Universal JSON
+    - Video -> 1 frame/2s (max 6, 384px) + Qwen2-VL-2B + Whisper-Tiny -> Universal JSON
+    - Docs (PDF/DOCX/etc.) -> deterministic synchronous extract_content_from_file
+    """
+    ext = os.path.splitext(filename or "")[1].lower()
+    size_kb = round(len(file_bytes) / 1024, 2)
+    base = {
+        "filename": filename,
+        "extension": ext,
+        "size_kb": size_kb,
+        "success": True,
+        "extracted_text": "",
+        "summary": "",
+        "metadata": {},
+        "error": None,
+    }
+    try:
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico"):
+            ing = await ingest_image_bytes(filename, file_bytes, size_kb=size_kb)
+            base.update(ing)
+            return base
+        if ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
+            ing = await ingest_audio_bytes(filename, file_bytes)
+            base.update(ing)
+            return base
+        if ext in (".mp4", ".mkv", ".webm", ".avi", ".mov"):
+            ing = await ingest_video_bytes(filename, file_bytes)
+            base.update(ing)
+            return base
+    except Exception as media_err:
+        logger.warning(f"Universal deep ingest fallback for '{filename}': {media_err}")
+    return await asyncio.to_thread(extract_content_from_file, filename, file_bytes)
+
+
 @app.post("/v1/files/extract")
 async def extract_file_endpoint(
     background_tasks: BackgroundTasks,
@@ -2243,8 +2287,8 @@ async def extract_file_endpoint(
     session_id: Optional[str] = Form(None)
 ):
     """
-    Extracts text, data tables, or visual metadata from uploaded files without Vector DB.
-    Guarded by security checks (MIME & size), content-hash caching, and Neon docs persistence.
+    Extracts Universal Rich JSON (Qwen2-VL-2B + Whisper-Tiny + 4-layer OCR/Color/Shape) or Doc text.
+    Enforces: Upload -> Hash check (Disk + Neon) -> Normalize -> Deep Ingest ONCE -> Save Neon -> Unload Vision.
     """
     temp_path = None
     try:
@@ -2260,7 +2304,7 @@ async def extract_file_endpoint(
             tf.write(content_bytes)
             temp_path = tf.name
 
-        # 2. STEP 1: Security Check (Size, Magic MIME, Double Extension)
+        # 2. STEP 1: Security Check (5MB images, 50MB videos, 10MB docs)
         is_safe, sec_msg = check_file(temp_path, filename)
         if not is_safe:
             logger.warning(f"Security check rejected file '{filename}': {sec_msg}")
@@ -2271,7 +2315,7 @@ async def extract_file_endpoint(
                     pass
             return JSONResponse(status_code=400, content={"success": False, "error": f"Security Block: {sec_msg}", "extracted_text": ""})
 
-        # 3. STEP 2: Content-Hash Scoped Cache Check (prevents stale collision across files with same name)
+        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check
         cached_res = get_from_cache(cache_name_key, "extract")
         if cached_res and isinstance(cached_res, dict):
             resp_cached = {k: v for k, v in cached_res.items() if k != "_thumbnail_b64"}
@@ -2295,10 +2339,39 @@ async def extract_file_endpoint(
             resp_cached["from_cache"] = True
             return JSONResponse(status_code=200, content=resp_cached)
 
-        # 4. STEP 3: Multi-Format Extraction
-        res = extract_content_from_file(filename, content_bytes)
+        # 3B. Rule 5: Cross-Session Neon Hash Cache Check (same file hash -> skip Qwen2-VL/Whisper!)
+        neon_hit = await asyncio.to_thread(neon_get_doc_by_hash, content_hash)
+        if neon_hit and neon_hit.get("extracted_text"):
+            ext_txt = neon_hit["extracted_text"]
+            neon_res = {
+                "filename": filename,
+                "extension": ext.lower(),
+                "size_kb": round(len(content_bytes) / 1024, 2),
+                "success": True,
+                "extracted_text": ext_txt,
+                "summary": f"Restored from Neon hash cache ({neon_hit.get('doc_type', 'doc')})",
+                "metadata": {"cache_source": "neon", "file_hash": content_hash},
+                "from_cache": True,
+                "error": None,
+            }
+            if session_id:
+                sess = session_memory_store.get_or_create(session_id)
+                pinned_doc = sess.pin_document(
+                    filename=filename,
+                    extracted_text=ext_txt,
+                    summary=neon_res["summary"],
+                    size_kb=neon_res["size_kb"],
+                )
+                neon_res["session_id"] = session_id
+                neon_res["pinned_to_session"] = True
+                neon_res["doc_id"] = pinned_doc.doc_id
+            save_to_cache(cache_name_key, "extract", neon_res)
+            return JSONResponse(status_code=200, content=neon_res)
 
-        # Pin extracted document to session working memory & Neon docs table if session_id provided
+        # 4. STEP 3: Universal Deep Ingest (single-slot Qwen2-VL-2B + Whisper-Tiny + 4-layer baseline)
+        res = await extract_content_from_file_async(filename, content_bytes)
+
+        # Pin extracted Universal JSON / document to session STM & Neon docs table
         if session_id and res.get("success", True):
             sess = session_memory_store.get_or_create(session_id)
             ext_txt = res.get("extracted_text", "")

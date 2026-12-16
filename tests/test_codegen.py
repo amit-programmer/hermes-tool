@@ -781,6 +781,7 @@ def test_image_video_and_lazy_moondream_vision():
         VISION_IDLE_UNLOAD_SEC,
         VISION_MMPROJ,
         VISION_N_CTX,
+        VISION_TIMEOUT_SEC,
         DualModelManagerSafe,
         needs_vision_model,
     )
@@ -864,15 +865,15 @@ def test_image_video_and_lazy_moondream_vision():
     assert needs_vision_model("is design ko behtar kaise banaye?", facts_block) is True
     assert needs_vision_model("video me pehle kya aaya baad me kya aaya?", "[VIDEO FACTS]\naudio text: hello") is False
 
-    # 5. Moondream2 config, single-slot swap, and 60s auto-unload
-    assert "moondream2" in MODELS["vision"][1].lower()
-    assert "mmproj" in VISION_MMPROJ[1].lower()
-    assert VISION_N_CTX == 2048 and VISION_IDLE_UNLOAD_SEC == 60.0
+    # 5. Qwen2-VL-2B config, single-slot swap (n_ctx=4096, n_threads=2, n_gpu_layers=0), immediate unload & 60s safety net
+    assert "qwen2-vl-2b" in MODELS["vision"][1].lower()
+    assert "mmproj-qwen2-vl-2b" in VISION_MMPROJ[1].lower()
+    assert VISION_N_CTX == 4096 and VISION_TIMEOUT_SEC == 90.0 and VISION_IDLE_UNLOAD_SEC == 60.0
 
     mgr = DualModelManagerSafe()
     vision_calls = []
 
-    class FakeMoondreamHandler:
+    class FakeQwen25VLHandler:
         def __init__(self, clip_model_path=""):
             self.clip_model_path = clip_model_path
 
@@ -882,14 +883,14 @@ def test_image_video_and_lazy_moondream_vision():
             self.closed = False
         def close(self):
             self.closed = True
-        def create_chat_completion(self, messages, max_tokens=256, temperature=0.2):
-            vision_calls.append((self.kwargs.get("n_ctx"), messages))
+        def create_chat_completion(self, messages, max_tokens=512, temperature=0.2):
+            vision_calls.append((self.kwargs, messages))
             return {"choices": [{"message": {"content": "Design clean aur minimal black-white contrast me hai."}}]}
 
     fake_lcpp = types.ModuleType("llama_cpp")
     fake_lcpp.Llama = FakeVisionLlama
     fake_fmt = types.ModuleType("llama_cpp.llama_chat_format")
-    fake_fmt.MoondreamChatHandler = FakeMoondreamHandler
+    fake_fmt.Qwen25VLChatHandler = FakeQwen25VLHandler
     prev_lcpp = sys.modules.get("llama_cpp")
     prev_fmt = sys.modules.get("llama_cpp.llama_chat_format")
     sys.modules["llama_cpp"] = fake_lcpp
@@ -898,14 +899,30 @@ def test_image_video_and_lazy_moondream_vision():
     try:
         v_ans = asyncio.run(mgr.generate_vision_safe("ye image dekh kar kaisa lag raha hai?", image_data_url=thumb_uri))
         assert "contrast" in v_ans
-        assert mgr.current_type == "vision"
-        assert vision_calls[0][0] == 2048
-
-        # Idle < 60s stays loaded; idle >= 60s auto-unloads
-        assert asyncio.run(mgr.unload_if_vision_idle()) is False
-        mgr._last_vision_used_at = time.time() - 65.0
-        assert asyncio.run(mgr.unload_if_vision_idle()) is True
+        # Rule 2: Unloaded immediately after vision job finishes
         assert mgr.current is None and mgr.current_type is None
+        assert vision_calls[0][0]["n_ctx"] == 4096
+        assert vision_calls[0][0]["n_threads"] == 2
+        assert vision_calls[0][0]["n_gpu_layers"] == 0
+
+        # Also test Universal Deep Ingest pipeline end-to-end (Image -> Universal JSON, no vision needed during chat!)
+        import io as _io
+        from services.universal_ingest import ingest_audio_bytes, ingest_image_bytes, ingest_video_bytes
+        from services.image_qa_guard import extract_facts_json_from_doc
+        buf = _io.BytesIO()
+        img_left.save(buf, format="PNG")
+        ing_res = asyncio.run(ingest_image_bytes("dsa.png", buf.getvalue(), size_kb=5.0))
+        ujson = ing_res["universal_json"]
+        assert ujson["file_type"] == "image"
+        for req_k in ("file_type", "summary", "texts", "objects", "icons", "colors", "layout", "transcript", "timeline", "not_visible"):
+            assert req_k in ujson
+        assert "[UNIVERSAL MEDIA JSON]" in ing_res["extracted_text"]
+        assert extract_facts_json_from_doc(ing_res["extracted_text"])["file_type"] == "image"
+        # Once Universal JSON is saved, chat never triggers vision model even on aesthetic queries!
+        assert needs_vision_model("ye image dekh kar kaisa lag raha hai?", ing_res["extracted_text"]) is False
+
+        aud_ing = asyncio.run(ingest_audio_bytes("clip.wav", b"RIFF0000WAVEfmt "))
+        assert aud_ing["universal_json"]["file_type"] == "audio"
     finally:
         if prev_lcpp is not None:
             sys.modules["llama_cpp"] = prev_lcpp

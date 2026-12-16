@@ -9,6 +9,9 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+_UNIVERSAL_JSON_RE = re.compile(
+    r"\[UNIVERSAL MEDIA JSON\]\s*(.*?)\s*\[/UNIVERSAL MEDIA JSON\]", re.DOTALL
+)
 _JSON_BLOCK_RE = re.compile(
     r"\[IMAGE FACTS JSON\]\s*(.*?)\s*\[/IMAGE FACTS JSON\]", re.DOTALL
 )
@@ -39,39 +42,49 @@ _SAFE_PROSE_WORDS = {
     "summary", "total", "title", "labels", "label", "design", "style", "clean",
     "simple", "clear", "complete", "closed", "open", "specific", "generic",
     "unknown", "data", "flow", "node", "nodes", "box", "boxes",
+    "objects", "icons", "layout", "timeline", "transcript", "segments",
     "django", "laravel", "fastapi", "flask", "python", "react", "javascript",
 }
 
 
 def extract_facts_json_from_doc(doc_text: str) -> Optional[Dict[str, Any]]:
-    """Parse canonical [IMAGE FACTS JSON] block out of active doc_text."""
+    """Parse canonical [UNIVERSAL MEDIA JSON] or [IMAGE FACTS JSON] block out of active doc_text."""
     if not doc_text:
         return None
-    m = _JSON_BLOCK_RE.search(doc_text)
-    if not m:
-        return None
-    try:
-        parsed = json.loads(m.group(1).strip())
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
+    for pat in (_UNIVERSAL_JSON_RE, _JSON_BLOCK_RE):
+        m = pat.search(doc_text)
+        if m:
+            try:
+                parsed = json.loads(m.group(1).strip())
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
+    return None
 
 
 def is_image_json_request(prompt: str, doc_text: str = "") -> bool:
     """
-    Type 6: User asks for JSON representation of the image ('JSON banao', 'JSON do').
+    Type 6: User asks for JSON representation of the image/media ('JSON banao', 'JSON do').
     Must return pure Facts JSON, NOT Python/Flask code.
     """
     p = (prompt or "").lower()
     if "json" not in p:
         return False
-    # Only treat as non-image coding if explicitly asking for a web server/endpoint
     if any(k in p for k in ("express", "fastapi", "flask", "api endpoint", "route banao", "python script")):
         return False
     return bool(
         any(
             marker in (doc_text or "")
-            for marker in ("[IMAGE FACTS]", "IMAGE ANALYSIS", "[IMAGE FACTS JSON]", "Image Document:")
+            for marker in (
+                "[UNIVERSAL MEDIA JSON]",
+                "[IMAGE FACTS]",
+                "IMAGE ANALYSIS",
+                "[IMAGE FACTS JSON]",
+                "Image Document:",
+                "[VIDEO FACTS]",
+                "[AUDIO FACTS]",
+            )
         )
     )
 

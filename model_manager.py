@@ -67,7 +67,10 @@ class ModelManager:
                 os.getenv("CODING_MODEL_FILE", "granite-3b-code-instruct.Q4_K_M.gguf"),
             ),
             "logic": ("bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF", "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf"),
-            "vision": ("vikhyatk/moondream2", "moondream2-q4_k_m.gguf"),
+            "vision": (
+                os.getenv("QWEN2VL_REPO", "bartowski/Qwen2-VL-2B-Instruct-GGUF"),
+                os.getenv("QWEN2VL_FILE", "Qwen2-VL-2B-Instruct-Q4_K_M.gguf"),
+            ),
             "audio": ("openai/whisper-tiny", "whisper-tiny.bin"),
         }
         mtype = model_type.lower() if model_type.lower() in files else "normal"
@@ -129,15 +132,18 @@ class ModelManager:
             gc.collect()
 
         path = self._get_path(want)
-        threads = int(os.getenv("CPU_THREADS", str(min(FAST_SETTINGS["n_threads"], os.cpu_count() or 4))))
+        threads = int(os.getenv("CPU_THREADS", "2")) if want == "vision" else int(
+            os.getenv("CPU_THREADS", str(min(FAST_SETTINGS["n_threads"], os.cpu_count() or 4)))
+        )
         n_batch = int(FAST_SETTINGS.get("n_batch", 128))
-        n_ctx = int(FAST_SETTINGS.get("n_ctx", 4096))
+        n_ctx = 4096 if want == "vision" else int(FAST_SETTINGS.get("n_ctx", 4096))
         logger.info(f"Loading GGUF '{want}' with {threads} threads, n_batch={n_batch}, n_ctx={n_ctx} from {path}...")
         self.current_model = Llama(
             model_path=path,
             n_ctx=n_ctx,
             n_threads=threads,
             n_batch=n_batch,
+            n_gpu_layers=0,
             verbose=False
         )
         self.current_type = want

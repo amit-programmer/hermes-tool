@@ -290,6 +290,28 @@ def get_docs_for_session(session_id: str, limit: int = 3) -> list:
         return []
 
 
+def get_doc_by_hash(file_hash: str):
+    """Rule 5: Look up previously ingested doc/media JSON by content hash across sessions."""
+    fhash = (file_hash or "").strip()[:64]
+    if not fhash:
+        return None
+    conn = get_conn()
+    if not conn:
+        return None
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT filename, extracted_text, doc_type, file_hash FROM docs WHERE file_hash=%s ORDER BY created_at DESC LIMIT 1",
+            (fhash,),
+        )
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
 def get_history(session_id: str, limit: int = 4) -> list:
     """Load bounded recent history for a session from Neon (2 coding/browser, 4 nontech)."""
     conn = get_conn()
