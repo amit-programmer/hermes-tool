@@ -25,15 +25,36 @@ except Exception:
     pytesseract = None
 
 
+_ALLOWED_SINGLE_OCR = {"l", "c", "x", "a", "i", "s", "r"}
+
+
+def is_clean_ocr_token(txt: str, conf: float, min_conf: float = 65.0) -> bool:
+    """Strict OCR quality gate: drop low-confidence or illustration/hair-line noise tokens."""
+    t = (txt or "").strip()
+    if not t or conf < min_conf:
+        return False
+    alnum = [c for c in t if c.isalnum()]
+    if not alnum:
+        return False
+    if len(t) == 1:
+        return t.lower() in _ALLOWED_SINGLE_OCR and conf >= 80.0
+    if len(alnum) / float(len(t)) < 0.6:
+        return False
+    # Reject edge/shading noise like 'iii', 'lll', '---'
+    if len(set(t.lower())) == 1 and len(t) >= 3:
+        return False
+    return True
+
+
 def image_hash(data: bytes) -> str:
     """Return 16-char SHA-256 content hash for an uploaded image."""
     return hashlib.sha256(data or b"").hexdigest()[:16]
 
 
-def ocr_image(path_or_bytes: Any) -> Tuple[str, List[str]]:
+def ocr_image(path_or_bytes: Any, min_conf: float = 65.0) -> Tuple[str, List[str]]:
     """
     OCR-first extraction with EXIF transpose + 2x upscale for small images (<1200px)
-    and confidence filtering (conf > 40). Returns (joined_text, word_list).
+    and strict confidence/noise gate (conf >= 65). Returns ("", []) when no readable text exists.
     """
     if pytesseract is None:
         return "", []
@@ -61,7 +82,7 @@ def ocr_image(path_or_bytes: Any) -> Tuple[str, List[str]]:
                         conf = int(float(data["conf"][i]))
                     except Exception:
                         conf = -1
-                    if txt and conf > 40:
+                    if is_clean_ocr_token(txt, conf, min_conf=min_conf) and txt.lower() not in seen:
                         words.append(txt)
                         seen.add(txt.lower())
             except Exception:
@@ -81,12 +102,18 @@ def classify_image_type(
     p = (prompt or "").lower()
     ocr = (ocr_text or "").lower()
     fj = facts_json or {}
-    arrows = fj.get("arrows") or []
-    box_count = int(fj.get("box_count") or 0)
-    shape = str(fj.get("shape") or "").lower()
+    stored_type = str(fj.get("subject_type") or fj.get("image_type") or "").lower()
+    if stored_type in ("character", "photo", "illustration", "anime") and not any(
+        k in p for k in ("diagram", "architecture", "flow", "arrow")
+    ):
+        return "character" if stored_type in ("character", "anime", "illustration") else "photo"
 
-    # Check visual structure clues first for diagram / text_heavy / logo
-    is_diagram_img = bool(arrows) or box_count >= 3 or (
+    arrows = fj.get("arrows") or []
+    shape = str(fj.get("shape") or "").lower()
+    persons = fj.get("persons") or []
+
+    # Real diagram indicators (arrows OR explicit architecture terms — NOT raw Canny edge box count!)
+    is_diagram_img = bool(arrows) or (
         any(k in ocr for k in ("server", "database", "client", "backend", "api", "gateway"))
         and len(ocr.split()) < 80
     )
@@ -94,15 +121,15 @@ def classify_image_type(
         return "text_heavy"
     if any(k in p for k in ("diagram", "architecture", "flow", "boxes", "arrow", "flowchart")):
         return "diagram"
-    if is_diagram_img and not any(k in p for k in ("character", "hairstyle", "face", "kapde")):
+    if is_diagram_img and not persons and not any(k in p for k in ("character", "hairstyle", "face", "kapde")):
         return "diagram"
     if any(k in p for k in ("screenshot", "screen", "window", "browser ui", "tab")):
         return "screenshot"
     if any(k in p for k in ("meme", "troll", "funny caption")):
         return "meme"
-    if any(k in p for k in ("logo", "banner", "brand", "circle", "icon")) or "circle" in shape:
+    if (any(k in p for k in ("logo", "banner", "brand", "circle", "icon")) or "circle" in shape) and not persons:
         return "logo_banner"
-    if any(k in p for k in ("character", "appearance", "hairstyle", "clothing", "kapde", "outfit", "accessories", "face mark")):
+    if persons or any(k in p for k in ("character", "appearance", "hairstyle", "clothing", "kapde", "outfit", "accessories", "face mark", "anime")):
         return "character"
     return "photo"
 
@@ -183,20 +210,24 @@ def check_image_mismatch(
 ) -> Optional[str]:
     """
     Step 6 Mismatch Guard:
-    - If user asks about a character/person/hairstyle/outfit on a Diagram or Text-Heavy Document -> refuse clearly without hallucinating.
-    - If user asks about diagram arrows/DB flow on a pure Photo/Character -> clarify cleanly.
+    - Never blocks character questions when subject_type is character/photo/illustration or persons[] is populated.
+    - Refuses cleanly ONLY when user asks character/appearance details on a confirmed technical diagram or pure text doc.
     """
     p = (prompt or "").lower()
     fj = facts_json or {}
+    subj = str(fj.get("subject_type") or fj.get("image_type") or "").lower()
+    persons = fj.get("persons") or []
     arrows = fj.get("arrows") or []
-    box_count = int(fj.get("box_count") or 0)
     labels_txt = " ".join(str(x) for x in (fj.get("labels") or fj.get("texts") or [])).lower()
     objects_txt = " ".join(str(x) for x in (fj.get("objects") or [])).lower()
+
+    if persons or subj in ("character", "photo", "illustration", "anime", "meme"):
+        return None
 
     asks_character = any(
         k in p for k in ("character", "hairstyle", "kapde", "clothing", "outfit", "accessories", "ladka", "ladki", "face mark")
     )
-    has_diagram_evidence = bool(arrows) or box_count >= 3 or any(
+    has_diagram_evidence = (subj == "diagram") or bool(arrows) or any(
         k in labels_txt for k in ("server", "database", "mobile app", "web app", "backend", "api gateway")
     )
     has_person_evidence = any(
@@ -206,7 +237,8 @@ def check_image_mismatch(
     if asks_character and has_diagram_evidence and not has_person_evidence:
         return "Is image me koi character/person nahi hai, ye technical architecture diagram hai."
 
-    if asks_character and (len((doc_text or "").split()) > 180) and not has_person_evidence:
+    ocr_words = fj.get("texts") or []
+    if asks_character and (subj == "document" or len(ocr_words) > 40) and not has_person_evidence:
         return "Is image me character nahi hai, ye text-heavy document hai."
 
     return None

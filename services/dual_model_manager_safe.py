@@ -62,7 +62,8 @@ CODING_MAX_TOKENS = 800
 VISION_MAX_TOKENS = 256
 VISION_N_CTX = 2048
 VISION_TEMPERATURE = 0.1
-VISION_TIMEOUT_SEC = float(os.getenv("VISION_TIMEOUT_SEC", "90"))
+VISION_TIMEOUT_SEC = float(os.getenv("VISION_TIMEOUT_SEC", "120"))
+VISION_INGEST_TIMEOUT_SEC = float(os.getenv("VISION_INGEST_TIMEOUT_SEC", "180"))
 VISION_IDLE_TIMEOUT = float(os.getenv("VISION_IDLE_TIMEOUT", "300"))
 VISION_IDLE_UNLOAD_SEC = VISION_IDLE_TIMEOUT
 CODING_REPEAT_PENALTY = 1.05
@@ -95,49 +96,79 @@ VISION_MMPROJ = (
 
 def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
     """
-    Lazy vision gate: if Deep Universal Media JSON is already ingested, Qwen 1.5B answers all
-    follow-up prompts in 1-3s without reloading vision. Only escalate on un-ingested legacy docs.
+    Fix 4 & 5: Bring Qwen2-VL-2B back into chat whenever a visual question is asked on an image
+    (position, color, object, character, hair, clothing, weapon, layout, scene) OR when the stored
+    entry is stale ('vision_model': 'baseline' / missing 'schema_version': 'v2').
     """
     doc = doc_text or ""
-    if "[UNIVERSAL MEDIA JSON]" in doc:
-        return False
     is_media = any(
         marker in doc
-        for marker in ("[IMAGE FACTS]", "IMAGE ANALYSIS", "[VIDEO FACTS]", "Image Document:", "Video File:")
+        for marker in (
+            "[UNIVERSAL MEDIA JSON]",
+            "[IMAGE FACTS]",
+            "IMAGE ANALYSIS",
+            "[VIDEO FACTS]",
+            "Image Document:",
+            "Video File:",
+        )
     )
     if not is_media:
         return False
 
+    # Stale baseline or pre-v2 entry -> must run VL cleanly
+    if '"vision_model": "baseline"' in doc or (
+        "[IMAGE FACTS]" in doc and '"schema_version": "v2"' not in doc
+    ):
+        return True
+
     p = (user_prompt or "").lower()
-    aesthetic_or_scene_triggers = (
-        "kaisa lag raha",
-        "kaise lag raha",
-        "kaisi lag rahi",
+    visual_chat_triggers = (
+        "is image me",
+        "isme kya",
+        "image me kya",
+        "photo me kya",
+        "kya dikh",
+        "kya hai",
+        "color",
+        "colour",
+        "rang",
+        "position",
+        "left",
+        "right",
+        "center",
+        "top",
+        "bottom",
+        "kahan hai",
+        "character",
+        "person",
+        "hair",
+        "hairstyle",
+        "face",
+        "eye",
+        "mark",
+        "cloth",
+        "kapde",
+        "shirt",
+        "outfit",
+        "weapon",
+        "sword",
+        "accessories",
+        "background",
+        "kaisa lag",
+        "kaise lag",
+        "kaisi lag",
+        "dekh",
+        "describe",
+        "object",
+        "pose",
         "aesthetic",
         "mood",
         "feeling",
-        "vibe",
-        "emotion",
-        "expression",
-        "face",
-        "chehra",
-        "behtar kaise",
-        "improve design",
-        "design ko behtar",
-        "design review",
         "scene",
-        "describe the image",
-        "describe this image",
-        "what is happening in",
-        "photo me log",
+        "design review",
+        "behtar kaise",
     )
-    if any(k in p for k in aesthetic_or_scene_triggers):
-        return True
-
-    ocr_empty = ("koi text nahi mila" in doc) and ("no circle detected" in doc)
-    if ocr_empty and any(k in p for k in ("kya dikh raha", "kya hai isme", "image me kya", "photo me kya")):
-        return True
-    return False
+    return any(k in p for k in visual_chat_triggers)
 
 
 def _parse_history_lines(
@@ -1000,6 +1031,7 @@ __all__ = [
     "VISION_MAX_TOKENS",
     "VISION_TEMPERATURE",
     "VISION_TIMEOUT_SEC",
+    "VISION_INGEST_TIMEOUT_SEC",
     "VISION_IDLE_TIMEOUT",
     "VISION_IDLE_UNLOAD_SEC",
     "needs_vision_model",

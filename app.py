@@ -175,10 +175,14 @@ from services.image_qa_guard import (
     build_strict_image_regen_prompt,
     check_missing_fact_question,
     extract_facts_json_from_doc,
+    extract_requested_json_keys,
     format_image_json_response,
+    format_strict_json_answer,
     is_image_code_build_request,
     is_image_json_request,
+    is_stale_media_cache,
     validate_image_answer,
+    validate_json_keys_strict,
 )
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.universal_ingest import (
@@ -677,9 +681,10 @@ async def handle_chat(
     # 2C. Deterministic Media / Image Facts JSON (Type 6), Absent-Fact Guard (Type 8), & Mismatch Guard
     facts_json = extract_facts_json_from_doc(doc_text) if has_doc else None
     img_type = classify_image_type(msg, doc_text, facts_json) if cache_cat == "image" else ""
-    if has_doc and is_image_json_request(msg, doc_text):
+    requested_json_keys = extract_requested_json_keys(msg) if (has_doc and is_image_json_request(msg, doc_text)) else []
+    if has_doc and is_image_json_request(msg, doc_text) and not requested_json_keys:
         return format_image_json_response(facts_json, doc_text)
-    if cache_cat == "image":
+    if cache_cat == "image" and not requested_json_keys:
         mismatch_reply = check_image_mismatch(msg, doc_text, facts_json)
         if mismatch_reply:
             return mismatch_reply
@@ -812,16 +817,59 @@ async def handle_chat(
                         merged_doc = f"{web_ctx}\n\n{gen_doc_base}".strip() if gen_doc_base else web_ctx
 
                     try:
-                        if is_media_ctx and needs_vision_model(gen_msg, doc_text):
-                            thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash)
-                            logger.info("Escalating visual aesthetic/scene query lazily to Qwen2-VL-2B Vision...")
-                            used_vision_model = True
-                            ans = await safe_dual_manager.generate_vision_safe(
-                                gen_msg,
-                                image_data_url=thumb_b64,
-                                doc_facts=merged_doc,
-                                max_tokens=256,
+                        if requested_json_keys:
+                            # Fix 6: Do NOT copy stored JSON when specific keys are requested; enforce exact keys
+                            schema_prompt = (
+                                f"{gen_msg}\n\n"
+                                f"[STRICT JSON SCHEMA: Return ONLY valid JSON with EXACTLY these keys: {', '.join(requested_json_keys)}. "
+                                "No extra keys, no prose outside JSON.]"
                             )
+                            thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash) if cache_cat == "image" else ""
+                            if thumb_b64:
+                                used_vision_model = True
+                                raw_j = await safe_dual_manager.generate_vision_safe(
+                                    schema_prompt, image_data_url=thumb_b64, doc_facts=merged_doc, max_tokens=256
+                                )
+                            else:
+                                raw_j = await safe_dual_manager.generate_nontech_v2(
+                                    schema_prompt, max_tokens=256, history=[], history_text="", doc_text=merged_doc, allow_continue=False
+                                )
+                            ok_schema, parsed_j = validate_json_keys_strict(raw_j, requested_json_keys)
+                            if not ok_schema:
+                                retry_schema_p = (
+                                    f"REJECTED: extra or missing keys. Return ONLY a JSON object with EXACTLY these keys: {requested_json_keys}.\n"
+                                    f"Original task: {msg}"
+                                )
+                                raw_j2 = await safe_dual_manager.generate_vision_safe(
+                                    retry_schema_p, image_data_url=thumb_b64, doc_facts=merged_doc, max_tokens=256
+                                ) if thumb_b64 else await safe_dual_manager.generate_nontech_v2(
+                                    retry_schema_p, max_tokens=256, history=[], history_text="", doc_text=merged_doc, allow_continue=False
+                                )
+                                ok_schema2, parsed_j2 = validate_json_keys_strict(raw_j2, requested_json_keys)
+                                parsed_final = parsed_j2 if ok_schema2 else (parsed_j2 or parsed_j)
+                            else:
+                                parsed_final = parsed_j
+                            ans = format_strict_json_answer(parsed_final, requested_json_keys, fallback_json=facts_json)
+                        elif is_media_ctx and needs_vision_model(gen_msg, doc_text):
+                            thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash)
+                            if thumb_b64:
+                                logger.info("Routing visual chat query directly to Qwen2-VL-2B Vision with image...")
+                                used_vision_model = True
+                                ans = await safe_dual_manager.generate_vision_safe(
+                                    gen_msg,
+                                    image_data_url=thumb_b64,
+                                    doc_facts=merged_doc,
+                                    max_tokens=256,
+                                )
+                            else:
+                                ans = await safe_dual_manager.generate_nontech_v2(
+                                    gen_msg,
+                                    max_tokens=effective_max,
+                                    history=bounded_history,
+                                    history_text=history_text,
+                                    doc_text=merged_doc,
+                                    allow_continue=False,
+                                )
                         else:
                             nt_kwargs = {"allow_continue": False} if cache_cat == "image" else {}
                             ans = await safe_dual_manager.generate_nontech_v2(
@@ -832,7 +880,7 @@ async def handle_chat(
                                 doc_text=merged_doc,
                                 **nt_kwargs,
                             )
-                            if cache_cat == "image" and ans:
+                            if cache_cat == "image" and ans and not used_vision_model:
                                 ok_facts, bad_words = validate_image_answer(ans, doc_text, msg)
                                 if not ok_facts:
                                     logger.warning(f"[ImageGuard] Hallucinated entities {bad_words} outside facts; regenerating strictly (max 1)...")
@@ -2328,58 +2376,63 @@ async def extract_file_endpoint(
                     pass
             return JSONResponse(status_code=400, content={"success": False, "error": f"Security Block: {sec_msg}", "extracted_text": ""})
 
-        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check
-        cached_res = get_from_cache(cache_name_key, "extract")
+        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check (v2 schema; invalidate stale baseline entries)
+        cached_res = get_from_cache(cache_name_key, "extract_v2")
         if cached_res and isinstance(cached_res, dict):
-            resp_cached = {k: v for k, v in cached_res.items() if k != "_thumbnail_b64"}
-            if session_id and cached_res.get("success", True):
-                sess = session_memory_store.get_or_create(session_id)
-                ext_txt = cached_res.get("extracted_text", "")
-                pinned_doc = sess.pin_document(
-                    filename=cached_res.get("filename", filename),
-                    extracted_text=ext_txt,
-                    summary=cached_res.get("summary", ""),
-                    size_kb=cached_res.get("size_kb", 0.0)
-                )
-                if cached_res.get("_thumbnail_b64"):
-                    d_txt_hash = hashlib.sha256(f"DOCUMENT: {filename}\n{ext_txt[:8000]}".encode("utf-8")).hexdigest()[:16]
-                    save_session_media_thumb(session_id, cached_res["_thumbnail_b64"], doc_hash=d_txt_hash)
-                d_type = classify_doc_type(filename, ext_txt)
-                background_tasks.add_task(neon_save_doc, session_id, content_hash, filename, ext_txt, d_type)
-                resp_cached["session_id"] = session_id
-                resp_cached["pinned_to_session"] = True
-                resp_cached["doc_id"] = pinned_doc.doc_id
-            resp_cached["from_cache"] = True
-            return JSONResponse(status_code=200, content=resp_cached)
+            ext_txt_c = cached_res.get("extracted_text", "")
+            d_type_c = classify_doc_type(filename, ext_txt_c)
+            if not is_stale_media_cache(ext_txt_c, d_type_c):
+                resp_cached = {k: v for k, v in cached_res.items() if k != "_thumbnail_b64"}
+                if session_id and cached_res.get("success", True):
+                    sess = session_memory_store.get_or_create(session_id)
+                    pinned_doc = sess.pin_document(
+                        filename=cached_res.get("filename", filename),
+                        extracted_text=ext_txt_c,
+                        summary=cached_res.get("summary", ""),
+                        size_kb=cached_res.get("size_kb", 0.0)
+                    )
+                    if cached_res.get("_thumbnail_b64"):
+                        d_txt_hash = hashlib.sha256(f"DOCUMENT: {filename}\n{ext_txt_c[:8000]}".encode("utf-8")).hexdigest()[:16]
+                        save_session_media_thumb(session_id, cached_res["_thumbnail_b64"], doc_hash=d_txt_hash)
+                    background_tasks.add_task(neon_save_doc, session_id, content_hash, filename, ext_txt_c, d_type_c)
+                    resp_cached["session_id"] = session_id
+                    resp_cached["pinned_to_session"] = True
+                    resp_cached["doc_id"] = pinned_doc.doc_id
+                resp_cached["from_cache"] = True
+                return JSONResponse(status_code=200, content=resp_cached)
+            logger.info(f"[CacheVersioning] Ignoring stale/baseline disk cache entry for '{filename}'; re-ingesting with VL...")
 
-        # 3B. Rule 5: Cross-Session Neon Hash Cache Check (same file hash -> skip Qwen2-VL/Whisper!)
+        # 3B. Rule 5: Cross-Session Neon Hash Cache Check (invalidate baseline / pre-v2 so anime.jpg auto re-ingests!)
         neon_hit = await asyncio.to_thread(neon_get_doc_by_hash, content_hash)
         if neon_hit and neon_hit.get("extracted_text"):
             ext_txt = neon_hit["extracted_text"]
-            neon_res = {
-                "filename": filename,
-                "extension": ext.lower(),
-                "size_kb": round(len(content_bytes) / 1024, 2),
-                "success": True,
-                "extracted_text": ext_txt,
-                "summary": f"Restored from Neon hash cache ({neon_hit.get('doc_type', 'doc')})",
-                "metadata": {"cache_source": "neon", "file_hash": content_hash},
-                "from_cache": True,
-                "error": None,
-            }
-            if session_id:
-                sess = session_memory_store.get_or_create(session_id)
-                pinned_doc = sess.pin_document(
-                    filename=filename,
-                    extracted_text=ext_txt,
-                    summary=neon_res["summary"],
-                    size_kb=neon_res["size_kb"],
-                )
-                neon_res["session_id"] = session_id
-                neon_res["pinned_to_session"] = True
-                neon_res["doc_id"] = pinned_doc.doc_id
-            save_to_cache(cache_name_key, "extract", neon_res)
-            return JSONResponse(status_code=200, content=neon_res)
+            n_dtype = neon_hit.get("doc_type", "doc")
+            if not is_stale_media_cache(ext_txt, n_dtype):
+                neon_res = {
+                    "filename": filename,
+                    "extension": ext.lower(),
+                    "size_kb": round(len(content_bytes) / 1024, 2),
+                    "success": True,
+                    "extracted_text": ext_txt,
+                    "summary": f"Restored from Neon hash cache ({n_dtype})",
+                    "metadata": {"cache_source": "neon", "file_hash": content_hash},
+                    "from_cache": True,
+                    "error": None,
+                }
+                if session_id:
+                    sess = session_memory_store.get_or_create(session_id)
+                    pinned_doc = sess.pin_document(
+                        filename=filename,
+                        extracted_text=ext_txt,
+                        summary=neon_res["summary"],
+                        size_kb=neon_res["size_kb"],
+                    )
+                    neon_res["session_id"] = session_id
+                    neon_res["pinned_to_session"] = True
+                    neon_res["doc_id"] = pinned_doc.doc_id
+                save_to_cache(cache_name_key, "extract_v2", neon_res)
+                return JSONResponse(status_code=200, content=neon_res)
+            logger.info(f"[CacheVersioning] Ignoring stale/baseline Neon entry for '{filename}' ({content_hash}); auto re-ingesting...")
 
         # 4. STEP 3: Universal Deep Ingest (single-slot Qwen2-VL-2B + Whisper-Tiny + 4-layer baseline)
         res = await extract_content_from_file_async(filename, content_bytes)
@@ -2403,9 +2456,9 @@ async def extract_file_endpoint(
             res["pinned_to_session"] = True
             res["doc_id"] = pinned_doc.doc_id
 
-        # 5. STEP 4: Cache the extraction scoped by content hash
+        # 5. STEP 4: Cache the extraction scoped by content hash (v2 namespace)
         if res.get("success", True):
-            save_to_cache(cache_name_key, "extract", res)
+            save_to_cache(cache_name_key, "extract_v2", res)
 
         resp_payload = {k: v for k, v in res.items() if k != "_thumbnail_b64"}
         return JSONResponse(status_code=200, content=resp_payload)

@@ -195,14 +195,15 @@ def _preprocess_for_ocr(pil_img: Image.Image) -> List[Tuple[Image.Image, float]]
 def _extract_ocr_layer1(pil_img: Image.Image, bg_rgb: Tuple[int, int, int]) -> Tuple[str, List[Dict[str, Any]]]:
     """
     Layer 1: Run preprocessed OCR (2x resize + grayscale + Otsu threshold, psm=6)
-    to extract both full text and positioned label entries [(text, pos, cx, cy, local_color)].
+    with strict confidence/noise gating (conf >= 65) so drawings/hair lines become empty [].
     """
     if pytesseract is None:
         return "", []
 
+    from services.vision_pipeline import is_clean_ocr_token
+
     views = _preprocess_for_ocr(pil_img)
     phrase_map: Dict[str, Dict[str, Any]] = {}
-    fallback_texts: List[str] = []
 
     for view_img, _ in views:
         vw, vh = view_img.size
@@ -218,7 +219,7 @@ def _extract_ocr_layer1(pil_img: Image.Image, bg_rgb: Tuple[int, int, int]) -> T
                     conf = float(data["conf"][i])
                 except Exception:
                     conf = -1.0
-                if not txt or conf < 30:
+                if not is_clean_ocr_token(txt, conf, min_conf=65.0):
                     continue
                 key = (
                     int(data.get("block_num", [0] * n)[i]),
@@ -258,19 +259,8 @@ def _extract_ocr_layer1(pil_img: Image.Image, bg_rgb: Tuple[int, int, int]) -> T
         except Exception:
             pass
 
-        try:
-            raw = pytesseract.image_to_string(view_img, config="--psm 6") or ""
-            cleaned = " ".join(raw.split()).strip()
-            if cleaned and cleaned not in fallback_texts:
-                fallback_texts.append(cleaned)
-        except Exception:
-            pass
-
     items = sorted(phrase_map.values(), key=lambda it: (it["cy"], it["cx"]))
-    if items:
-        combined_text = " | ".join(it["text"] for it in items)[:500]
-    else:
-        combined_text = " | ".join(fallback_texts)[:500]
+    combined_text = " | ".join(it["text"] for it in items)[:500] if items else ""
     return combined_text, items
 
 
@@ -542,26 +532,36 @@ def analyze_image_pil_and_bgr(pil_img: Image.Image, bgr_img: Optional[Any] = Non
         [t.strip() for t in ocr_text.split("|") if t.strip()] if ocr_text else []
     )
 
-    facts_json = {
+    is_diagram = bool(relations["arrows"]) or any(
+        k in ocr_text.lower() for k in ("server", "database", "client", "backend", "api gateway")
+    )
+    facts_json: Dict[str, Any] = {
         "title": relations["title"] or (labels[0] if labels else "NOT MENTIONED"),
         "labels": labels,
         "positioned_labels": positioned_labels,
-        "clients": relations["clients"],
-        "server": relations["server"] or "NOT MENTIONED",
-        "frameworks": frameworks,
-        "storage": relations["storage"],
-        "credit": relations["credit"] or "NOT MENTIONED",
-        "arrows": relations["arrows"],
         "background": colors["bg_label"],
         "text_color": colors["fg_label"],
         "top3_colors": colors["top3_list"],
         "shape": shape_desc,
         "font": font_desc,
-        "box_count": box_count,
-        "specific_db": specific_db,
-        "specific_cloud": specific_cloud,
+        "text_present": bool(labels),
         "font_name": "NOT MENTIONED",
     }
+    if is_diagram:
+        facts_json.update(
+            {
+                "subject_type": "diagram",
+                "clients": relations["clients"],
+                "server": relations["server"] or "NOT MENTIONED",
+                "frameworks": frameworks,
+                "storage": relations["storage"],
+                "credit": relations["credit"] or "NOT MENTIONED",
+                "arrows": relations["arrows"],
+                "box_count": box_count,
+                "specific_db": specific_db,
+                "specific_cloud": specific_cloud,
+            }
+        )
 
     return {
         "text": ocr_text,

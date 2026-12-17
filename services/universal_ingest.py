@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 from PIL import Image
 
 from services.dual_model_manager_safe import (
+    VISION_INGEST_TIMEOUT_SEC,
     VISION_MAX_TOKENS,
     VISION_TEMPERATURE,
     VISION_TIMEOUT_SEC,
@@ -24,29 +25,28 @@ from services.dual_model_manager_safe import (
 from services.image_analyzer import (
     _cap_image_size,
     analyze_image_pil_and_bgr,
-    format_image_facts,
     make_media_thumbnail_b64,
 )
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.vision_pipeline import (
-    build_vision_prompt_for_type,
     classify_image_type,
     ocr_image,
     summarize_text_heavy_ocr,
     validate_vision_output,
 )
 
-UNIVERSAL_VISION_PROMPT = """Analyze this visual input deeply and accurately. Return ONLY valid JSON with these keys:
+UNIVERSAL_VISION_PROMPT = """Look carefully at this image. Return ONLY valid JSON with these exact keys:
 {
-  "summary": "1 concise sentence describing what is shown",
-  "texts": ["every visible text string with its position e.g. Title - top"],
-  "objects": ["visible physical objects or diagram boxes"],
-  "icons": ["logos, icons, shapes, symbols visible"],
-  "colors": ["background color", "main text/foreground colors"],
-  "layout": "spatial layout across top, left, center, right, bottom",
-  "not_visible": ["specific DB, cloud provider, font name, or details NOT shown"]
+  "subject_type": "character|photo|illustration|diagram|document|screenshot|logo|meme",
+  "summary": "1-2 concise sentences describing what is visually shown",
+  "persons": [{"description": "appearance/face/expression", "hair": "hair color & style", "clothing": "outfit details", "accessories": "weapon/glasses/bag/etc."}],
+  "objects": ["visible physical objects, items, or weapons"],
+  "colors": ["background color", "main visible foreground/outfit colors"],
+  "text_present": true,
+  "texts": ["ONLY clearly readable text strings with position, or [] if no readable text"],
+  "layout": "where elements appear across top, left, center, right, bottom"
 }
-Never guess text, names, or brands that are not clearly visible."""
+Rules: If no readable text exists, set "text_present": false and "texts": []. Never invent text, servers, or databases unless literally drawn."""
 
 
 def _parse_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
@@ -96,11 +96,11 @@ async def ingest_image_bytes(
     filename: str, file_bytes: bytes, size_kb: float = 0.0
 ) -> Dict[str, Any]:
     """
-    Universal Image Deep Ingest:
-    1. Resize <= 1024px
-    2. Run deterministic 4-layer baseline (OCR + Color + Circle/Gap + Logos)
-    3. Run Qwen2-VL-2B once (90s timeout, Semaphore=1, immediate unload)
-    4. Merge into canonical Universal JSON for 1-3s follow-ups via Qwen 1.5B
+    Universal Image Deep Ingest (v2):
+    1. Normalize image (<=512px for fast Qwen2-VL-2B encode + <=1024px for crisp OCR gate)
+    2. VL-FIRST: Qwen2-VL-2B generates generic visual JSON (subject_type, persons, objects, colors, layout)
+    3. OCR Gate: drop low-confidence (<65) / noise; if no readable text -> text_present=False, texts=[]
+    4. Diagram fields (clients/server/frameworks/storage/arrows/db) attached ONLY if subject_type == 'diagram'
     """
     pil_orig = Image.open(io.BytesIO(file_bytes))
     orig_w, orig_h = pil_orig.size
@@ -108,104 +108,143 @@ async def ingest_image_bytes(
     img_mode = pil_orig.mode
 
     capped = _cap_image_size(pil_orig, 1024)
+    # Strict OCR confidence gate (>=65) runs first as text ground truth
+    ocr_str, ocr_words = ocr_image(pil_orig, min_conf=65.0)
     base_facts = analyze_image_pil_and_bgr(capped)
-    ocr_str, ocr_words = ocr_image(pil_orig)
     combined_ocr = ocr_str or base_facts.get("text", "")
     fj = base_facts.get("facts_json") or {}
-    img_type = classify_image_type("", combined_ocr, fj)
     chunk_summary = summarize_text_heavy_ocr(combined_ocr) if len(combined_ocr) > 1500 else ""
 
-    thumb_uri = make_media_thumbnail_b64(capped, max_dim=1024)
-    small_thumb_uri = make_media_thumbnail_b64(capped, max_dim=384)
+    # 512px VL image cuts CLIP encode time ~3x on CPU (avoids 44s+ timeout!)
+    vl_thumb_uri = make_media_thumbnail_b64(capped, max_dim=512)
+    chat_thumb_uri = make_media_thumbnail_b64(capped, max_dim=512)
 
-    typed_prompt = build_vision_prompt_for_type(
-        img_type,
-        user_prompt="Return ONLY valid JSON with summary, texts, objects, icons, colors, layout, not_visible.",
-        ocr_text=chunk_summary or combined_ocr,
-    )
+    ocr_hint = chunk_summary or combined_ocr or "NONE (set text_present=false, texts=[])"
+    vl_prompt = f"{UNIVERSAL_VISION_PROMPT}\nVerified OCR hint: {ocr_hint[:900]}"
     vision_res = await safe_dual_manager.ingest_vision_once(
-        [thumb_uri],
-        typed_prompt,
+        [vl_thumb_uri],
+        vl_prompt,
         max_tokens=VISION_MAX_TOKENS,
-        timeout_sec=VISION_TIMEOUT_SEC,
+        timeout_sec=VISION_INGEST_TIMEOUT_SEC,
         temperature=VISION_TEMPERATURE,
     )
     raw_vision_text = validate_vision_output(vision_res.get("text", ""), ocr_words) if vision_res.get("ok") else ""
     vjson = _parse_json_object(raw_vision_text) if raw_vision_text else None
+    vision_ok = bool(vision_res.get("ok") and raw_vision_text)
 
-    not_vis: List[str] = []
-    if fj.get("specific_db") == "NOT MENTIONED":
-        not_vis.append("specific database name (NOT MENTIONED)")
-    if fj.get("specific_cloud") == "NOT MENTIONED":
-        not_vis.append("specific cloud provider (NOT MENTIONED)")
-    if fj.get("font_name") == "NOT MENTIONED":
-        not_vis.append("exact font family name (NOT MENTIONED)")
+    prelim_type = classify_image_type("", combined_ocr, fj)
+    raw_subj = str((vjson or {}).get("subject_type") or "").strip().lower()
+    if raw_subj in ("character", "photo", "illustration", "diagram", "document", "screenshot", "logo", "meme", "anime"):
+        subj_type = "character" if raw_subj == "anime" else raw_subj
+    elif prelim_type == "diagram":
+        subj_type = "diagram"
+    elif prelim_type == "text_heavy":
+        subj_type = "document"
+    elif prelim_type == "logo_banner":
+        subj_type = "logo"
+    else:
+        subj_type = prelim_type
 
-    layout_str = " | ".join(
+    # OCR-gated texts list: NEVER inject garbage lines into non-text illustrations
+    if subj_type == "diagram":
+        ocr_texts = fj.get("positioned_labels") or fj.get("labels") or ([] if not combined_ocr else [combined_ocr])
+    else:
+        ocr_texts = ocr_words or ([] if not combined_ocr else [combined_ocr])
+    vl_texts = (vjson or {}).get("texts") or []
+    # Keep VL texts only if OCR also passed text gate, or VL explicitly saw clear sign text while text_present is True
+    final_texts = _dedup_str_list(ocr_texts, vl_texts if (ocr_texts or (vjson or {}).get("text_present") is True) else [])
+    text_present = bool(final_texts)
+
+    persons = (vjson or {}).get("persons") if isinstance((vjson or {}).get("persons"), list) else []
+    objects = _dedup_str_list(
+        (vjson or {}).get("objects") or [],
+        [base_facts.get("shape", "")] if (subj_type == "logo" and base_facts.get("shape") not in ("", "no circle detected")) else [],
+    )
+    colors = _dedup_str_list(
+        [
+            f"background: {base_facts.get('background', 'unknown')}",
+            f"text/foreground contrast: {base_facts.get('text_color', 'unknown')}",
+        ],
+        fj.get("top3_colors") or [],
+        (vjson or {}).get("colors") or [],
+    )
+
+    fallback_summary = (
+        raw_vision_text[:280]
+        if (vision_ok and not vjson)
+        else (chunk_summary[:260] if chunk_summary else f"Image ({capped.width}x{capped.height}px, {img_format}, type={subj_type})")
+    )
+    layout_default = " | ".join(
         part
         for part in (
-            f"Left: {', '.join(fj.get('clients') or [])}" if fj.get("clients") else "",
-            f"Center: {fj.get('server')}" if fj.get("server") and fj.get("server") != "NOT MENTIONED" else "",
-            f"Right: {', '.join(fj.get('storage') or [])}" if fj.get("storage") else "",
-            f"Shape: {base_facts.get('shape', '')}" if base_facts.get("shape") else "",
+            f"Left: {', '.join(fj.get('clients') or [])}" if (subj_type == "diagram" and fj.get("clients")) else "",
+            f"Center: {fj.get('server')}" if (subj_type == "diagram" and fj.get("server") not in ("", "NOT MENTIONED", None)) else "",
+            f"Right: {', '.join(fj.get('storage') or [])}" if (subj_type == "diagram" and fj.get("storage")) else "",
+            f"Shape: {base_facts.get('shape', '')}" if (subj_type == "logo" and base_facts.get("shape")) else "",
         )
         if part
-    ) or base_facts.get("shape", "single graphic")
+    ) or f"{capped.width}x{capped.height} visual layout"
 
     universal_json: Dict[str, Any] = {
+        "schema_version": "v2",
         "file_type": "image",
-        "image_type": img_type,
-        "summary": (vjson or {}).get("summary") or (chunk_summary[:260] if chunk_summary else f"Image ({capped.width}x{capped.height}px, {img_format}): {combined_ocr[:140] or base_facts.get('shape')}"),
-        "texts": _dedup_str_list(fj.get("positioned_labels") or fj.get("labels") or [], (vjson or {}).get("texts") or []),
-        "objects": _dedup_str_list(
-            (vjson or {}).get("objects") or [],
-            [base_facts.get("shape", "")] if base_facts.get("shape") not in ("", "no circle detected") else [],
-        ),
-        "icons": _dedup_str_list(
-            base_facts.get("frameworks") or [],
-            (vjson or {}).get("icons") or [],
-        ),
-        "colors": _dedup_str_list(
-            [
-                f"background: {base_facts.get('background', 'unknown')}",
-                f"text color: {base_facts.get('text_color', 'unknown')}",
-            ],
-            fj.get("top3_colors") or [],
-            (vjson or {}).get("colors") or [],
-        ),
-        "layout": (vjson or {}).get("layout") or layout_str,
-        "transcript": "",
-        "timeline": "",
-        "chunk_summary": chunk_summary,
-        "vision_model": "Qwen2-VL-2B" if vjson else "baseline",
-        "not_visible": _dedup_str_list(not_vis, (vjson or {}).get("not_visible") or []),
-        # Compatibility metadata for deterministic guards & code replication
-        "title": fj.get("title", "NOT MENTIONED"),
-        "labels": fj.get("labels") or [],
-        "positioned_labels": fj.get("positioned_labels") or [],
-        "arrows": fj.get("arrows") or [],
-        "frameworks": fj.get("frameworks") or [],
-        "background": base_facts.get("background", "unknown"),
-        "text_color": base_facts.get("text_color", "unknown"),
-        "shape": base_facts.get("shape", "unknown"),
-        "font": base_facts.get("font", "unknown"),
-        "specific_db": fj.get("specific_db", "NOT MENTIONED"),
-        "specific_cloud": fj.get("specific_cloud", "NOT MENTIONED"),
-        "font_name": fj.get("font_name", "NOT MENTIONED"),
+        "subject_type": subj_type,
+        "summary": (vjson or {}).get("summary") or fallback_summary,
+        "persons": persons,
+        "objects": objects,
+        "colors": colors,
+        "text_present": text_present,
+        "texts": final_texts,
+        "layout": (vjson or {}).get("layout") or layout_default,
+        "vision_model": "Qwen2-VL-2B" if vision_ok else "baseline",
     }
+    if chunk_summary:
+        universal_json["chunk_summary"] = chunk_summary
 
-    facts_block = format_image_facts(base_facts)
+    # Rule 2: Diagram fields ONLY when subject_type == 'diagram'
+    if subj_type == "diagram":
+        universal_json.update(
+            {
+                "clients": fj.get("clients") or [],
+                "server": fj.get("server", "NOT MENTIONED"),
+                "frameworks": fj.get("frameworks") or [],
+                "storage": fj.get("storage") or [],
+                "arrows": fj.get("arrows") or [],
+                "specific_db": fj.get("specific_db", "NOT MENTIONED"),
+                "specific_cloud": fj.get("specific_cloud", "NOT MENTIONED"),
+                "labels": fj.get("labels") or [],
+                "positioned_labels": fj.get("positioned_labels") or [],
+            }
+        )
+
     header_lines = [
         f"### Image Document: `{filename}`",
-        f"- **Dimensions:** {orig_w:,} x {orig_h:,} px (normalized {capped.width}x{capped.height}px) | **Format:** {img_format} ({img_mode}) | **File Size:** {size_kb:,} KB",
-        f"- **Vision Engine:** {'Qwen2-VL-2B + 4-Layer Facts' if vjson else ('Timeout (>90s) - 4-Layer Baseline' if vision_res.get('timed_out') else '4-Layer OCR+Color+Shape Baseline')}",
+        f"- **Dimensions:** {orig_w:,} x {orig_h:,} px (VL={min(512, max(capped.size))}px) | **Format:** {img_format} ({img_mode}) | **File Size:** {size_kb:,} KB",
+        f"- **Vision Engine:** {'Qwen2-VL-2B' if vision_ok else ('Timeout - Baseline Fallback' if vision_res.get('timed_out') else 'OCR+Color Baseline Fallback')} | **Subject Type:** {subj_type}",
         "",
-        facts_block,
+        "[IMAGE FACTS]",
+        "IMAGE ANALYSIS (v2 VL + Strict OCR Gate):",
+        f"subject_type: {subj_type}",
+        f"summary: {universal_json['summary']}",
+        f"text_present: {str(text_present).lower()}",
+        f"texts: {', '.join(final_texts) if final_texts else 'NONE'}",
+        f"colors: {', '.join(colors)}",
+        f"objects: {', '.join(objects) if objects else 'see VL caption'}",
+        f"persons: {json.dumps(persons, ensure_ascii=False) if persons else 'NONE'}",
+        f"layout: {universal_json['layout']}",
     ]
+    if subj_type == "diagram":
+        header_lines.extend(
+            [
+                f"frameworks: {', '.join(universal_json.get('frameworks') or []) or 'NONE'}",
+                f"arrows: {', '.join(universal_json.get('arrows') or []) or 'NONE'}",
+            ]
+        )
+
     extracted_text = render_universal_media_doc(universal_json, header_lines)
     return {
         "extracted_text": extracted_text,
-        "summary": f"Image ({orig_w}x{orig_h}px, {img_format})",
+        "summary": f"Image ({orig_w}x{orig_h}px, {img_format}, {subj_type})",
         "universal_json": universal_json,
         "metadata": {
             "width": orig_w,
@@ -213,10 +252,12 @@ async def ingest_image_bytes(
             "normalized_width": capped.width,
             "normalized_height": capped.height,
             "format": img_format,
-            "vision_model": "Qwen2-VL-2B" if vjson else "baseline",
+            "subject_type": subj_type,
+            "vision_model": universal_json["vision_model"],
+            "schema_version": "v2",
             "timed_out": bool(vision_res.get("timed_out")),
         },
-        "_thumbnail_b64": small_thumb_uri,
+        "_thumbnail_b64": chat_thumb_uri,
         "error": None,
     }
 

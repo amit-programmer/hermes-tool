@@ -75,6 +75,84 @@ def extract_facts_json_from_doc(doc_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def is_stale_media_cache(ext_txt: str, doc_type: str = "") -> bool:
+    """Fix 5: Invalidate cached/Neon image entries built with baseline or pre-v2 schema so they auto re-ingest."""
+    txt = ext_txt or ""
+    dt = (doc_type or "").lower()
+    if dt == "image" or "[IMAGE FACTS]" in txt or "Image Document:" in txt[:250]:
+        if '"vision_model": "baseline"' in txt:
+            return True
+        if '"schema_version": "v2"' not in txt:
+            return True
+    return False
+
+
+def extract_requested_json_keys(prompt: str) -> List[str]:
+    """
+    Fix 6: Detect explicit JSON keys requested by the user (e.g. 'keys: character, clothing, weapon'
+    or inline JSON schema '{"character": ..., "colors": ...}'). Returns [] if generic JSON requested.
+    """
+    raw = prompt or ""
+    # 1. Inline JSON object example in prompt
+    m_obj = re.search(r"\{([^{}]{3,300})\}", raw)
+    if m_obj:
+        keys = re.findall(r'"([a-zA-Z0-9_]+)"\s*:', m_obj.group(1))
+        if keys:
+            return list(dict.fromkeys(keys))
+
+    # 2. Explicit 'keys: a, b, c' or 'fields: a, b, c'
+    m_list = re.search(r"(?:keys|fields)\s*[:=\-]\s*([^\n.?!]{2,180})", raw, re.IGNORECASE)
+    if m_list:
+        part = re.sub(r"\b(?:only|sirf|and|aur|in|me|json|chahiye)\b", ",", m_list.group(1), flags=re.IGNORECASE)
+        tokens = [t.strip(" \"'`()[]{}") for t in re.split(r"[,;/|]+", part)]
+        keys = [re.sub(r"\s+", "_", t.lower()) for t in tokens if re.match(r"^[a-zA-Z][a-zA-Z0-9_\s]{0,30}$", t)]
+        if keys:
+            return list(dict.fromkeys(keys))
+    return []
+
+
+def validate_json_keys_strict(
+    raw_output: str, requested_keys: List[str]
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Fix 6: Enforce exact requested JSON keys; reject extra or missing keys."""
+    txt = (raw_output or "").strip()
+    if not txt or not requested_keys:
+        return False, None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", txt, re.DOTALL)
+    candidate = fenced.group(1) if fenced else txt
+    if not candidate.startswith("{"):
+        m = re.search(r"\{.*\}", candidate, re.DOTALL)
+        if m:
+            candidate = m.group(0)
+    try:
+        parsed = json.loads(candidate)
+    except Exception:
+        return False, None
+    if not isinstance(parsed, dict):
+        return False, None
+    req_set = {k.strip() for k in requested_keys if k.strip()}
+    got_set = set(parsed.keys())
+    return got_set == req_set, parsed
+
+
+def format_strict_json_answer(
+    parsed: Optional[Dict[str, Any]],
+    requested_keys: List[str],
+    fallback_json: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Render clean ```json output strictly limited to requested_keys."""
+    src = parsed if isinstance(parsed, dict) else (fallback_json or {})
+    out = {}
+    for k in requested_keys:
+        if k in src:
+            out[k] = src[k]
+        elif fallback_json and k in fallback_json:
+            out[k] = fallback_json[k]
+        else:
+            out[k] = "NOT MENTIONED"
+    return "```json\n" + json.dumps(out, ensure_ascii=False, indent=2) + "\n```"
+
+
 def is_image_json_request(prompt: str, doc_text: str = "") -> bool:
     """
     Type 6: User asks for JSON representation of the image/media ('JSON banao', 'JSON do').
@@ -135,9 +213,14 @@ def is_image_code_build_request(prompt: str) -> bool:
 
 
 def format_image_json_response(facts_json: Optional[Dict[str, Any]], doc_text: str) -> str:
-    """Type 6 deterministic answer: return ONLY clean ```json ... ``` from extracted image facts."""
+    """Type 6 deterministic answer: return ONLY clean generic v2 JSON from extracted media facts."""
     if facts_json:
-        return "```json\n" + json.dumps(facts_json, ensure_ascii=False, indent=2) + "\n```"
+        cleaned = dict(facts_json)
+        # Keep diagram-only keys strictly limited to subject_type == 'diagram'
+        if str(cleaned.get("subject_type") or cleaned.get("image_type") or "").lower() != "diagram":
+            for diag_k in ("clients", "server", "frameworks", "storage", "arrows", "specific_db", "specific_cloud", "box_count"):
+                cleaned.pop(diag_k, None)
+        return "```json\n" + json.dumps(cleaned, ensure_ascii=False, indent=2) + "\n```"
     fallback = {"raw_facts": (doc_text or "")[:1200]}
     return "```json\n" + json.dumps(fallback, ensure_ascii=False, indent=2) + "\n```"
 
