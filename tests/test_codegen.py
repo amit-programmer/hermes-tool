@@ -865,10 +865,10 @@ def test_image_video_and_lazy_moondream_vision():
     assert needs_vision_model("is design ko behtar kaise banaye?", facts_block) is True
     assert needs_vision_model("video me pehle kya aaya baad me kya aaya?", "[VIDEO FACTS]\naudio text: hello") is False
 
-    # 5. Qwen2-VL-2B config, single-slot swap (n_ctx=4096, n_threads=2, n_gpu_layers=0), immediate unload & 60s safety net
+    # 5. Qwen2-VL-2B config, single-slot swap (n_ctx=2048, max_tokens=256, temp=0.1, 300s idle unload)
     assert "qwen2-vl-2b" in MODELS["vision"][1].lower()
     assert "mmproj-qwen2-vl-2b" in VISION_MMPROJ[1].lower()
-    assert VISION_N_CTX == 4096 and VISION_TIMEOUT_SEC == 90.0 and VISION_IDLE_UNLOAD_SEC == 60.0
+    assert VISION_N_CTX == 2048 and VISION_TIMEOUT_SEC == 90.0 and VISION_IDLE_UNLOAD_SEC == 300.0
 
     mgr = DualModelManagerSafe()
     vision_calls = []
@@ -899,11 +899,15 @@ def test_image_video_and_lazy_moondream_vision():
     try:
         v_ans = asyncio.run(mgr.generate_vision_safe("ye image dekh kar kaisa lag raha hai?", image_data_url=thumb_uri))
         assert "contrast" in v_ans
-        # Rule 2: Unloaded immediately after vision job finishes
-        assert mgr.current is None and mgr.current_type is None
-        assert vision_calls[0][0]["n_ctx"] == 4096
+        # Fix 2: Vision stays warm in RAM during 300s window, unloads only after >=300s idle
+        assert mgr.current_type == "vision"
+        assert vision_calls[0][0]["n_ctx"] == 2048
         assert vision_calls[0][0]["n_threads"] == 2
         assert vision_calls[0][0]["n_gpu_layers"] == 0
+        assert asyncio.run(mgr.unload_if_vision_idle()) is False
+        mgr._last_vision_used_at = time.time() - 310.0
+        assert asyncio.run(mgr.unload_if_vision_idle()) is True
+        assert mgr.current is None and mgr.current_type is None
 
         # Also test Universal Deep Ingest pipeline end-to-end (Image -> Universal JSON, no vision needed during chat!)
         import io as _io
@@ -1067,6 +1071,55 @@ def test_4layer_image_diagram_and_hallucination_guard():
             p.unlink(missing_ok=True)
 
 
+def test_universal_vision_pipeline_and_fixes():
+    from services.dual_model_manager_safe import VISION_IDLE_TIMEOUT, VISION_MAX_TOKENS, VISION_TEMPERATURE
+    from services.image_qa_guard import validate_image_answer
+    from services.vision_pipeline import (
+        build_vision_prompt_for_type,
+        check_image_mismatch,
+        chunk_ocr_text,
+        classify_image_type,
+        image_hash,
+        summarize_text_heavy_ocr,
+        validate_vision_output,
+    )
+
+    assert len(image_hash(b"test-bytes")) == 16
+    assert VISION_IDLE_TIMEOUT == 300.0 and VISION_MAX_TOKENS == 256 and VISION_TEMPERATURE == 0.1
+
+    # Classify types cleanly
+    assert classify_image_type("Character hairstyle aur kapde batao", "boy blue") == "character"
+    assert classify_image_type("Summarize this page", "word " * 95) == "text_heavy"
+    assert classify_image_type("Backend architecture arrows flow", "Server Database") == "diagram"
+    assert classify_image_type("Logo colors batao", "DSA", {"shape": "1 circle"}) == "logo_banner"
+
+    # Prompt customization & quoted OCR validation
+    dp = build_vision_prompt_for_type("diagram", "Arrow batao", "Server Database")
+    assert "DIAGRAM" in dp and "Do NOT invent" in dp
+    cp = build_vision_prompt_for_type("character", "Appearance batao", "")
+    assert "hairstyle" in cp and "clothing" in cp
+
+    validated = validate_vision_output('The sign says "DSA" and also mentions "FAKECORP".', ["DSA"])
+    assert '"DSA"' in validated and "FAKECORP" not in validated
+
+    # Mismatch guard: character prompt on diagram -> clean refusal
+    mis = check_image_mismatch("Character appearance aur hairstyle batao", "", {"arrows": ["Server -> Database"], "labels": ["Server", "Database"]})
+    assert mis and "character" in mis.lower()
+
+    # Text-heavy chunking (>1500 chars -> 1000-char chunks)
+    long_ocr = ("Sentence about distributed microservices architecture scaling smoothly. " * 35).strip()
+    assert len(long_ocr) > 1500
+    chunks = chunk_ocr_text(long_ocr, chunk_size=1000)
+    assert len(chunks) >= 2 and all(len(c) <= 1000 for c in chunks)
+    chunked_summary = summarize_text_heavy_ocr(long_ocr)
+    assert "[Chunk 1/" in chunked_summary
+
+    # ImageGuard verb / sentence-starter regression fix
+    prose_ans = "Observe the clean diagram. Determine the layout. Based on OCR, There is a Server box. They connect nicely."
+    ok_verbs, bad_verbs = validate_image_answer(prose_ans, "[IMAGE FACTS]\nlabels: Server", "Describe image")
+    assert ok_verbs is True and bad_verbs == []
+
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -1093,4 +1146,5 @@ if __name__ == '__main__':
     test_p0_to_p3_fixes()
     test_image_video_and_lazy_moondream_vision()
     test_4layer_image_diagram_and_hallucination_guard()
+    test_universal_vision_pipeline_and_fixes()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

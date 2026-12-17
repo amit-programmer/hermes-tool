@@ -44,6 +44,18 @@ _SAFE_PROSE_WORDS = {
     "unknown", "data", "flow", "node", "nodes", "box", "boxes",
     "objects", "icons", "layout", "timeline", "transcript", "segments",
     "django", "laravel", "fastapi", "flask", "python", "react", "javascript",
+    # Common English sentence-openers, verbs & transitions (never flag as proper nouns!)
+    "observe", "determine", "based", "there", "they", "these", "those", "first",
+    "second", "third", "next", "look", "looking", "shows", "showing", "contains",
+    "displays", "features", "notice", "according", "overall", "however", "although",
+    "since", "when", "while", "where", "with", "from", "into", "each", "both",
+    "some", "many", "most", "also", "even", "thus", "therefore", "furthermore",
+    "moreover", "additionally", "conclusion", "appearance", "hairstyle", "clothing",
+    "accessories", "wearing", "character", "person", "photo", "document",
+    "screenshot", "meme", "banner", "step", "part", "point", "points", "item",
+    "items", "above", "below", "please", "sorry", "cannot", "unable", "sure",
+    "answer", "question", "given", "provided", "visible", "visual", "seen",
+    "ocr", "ui", "ux", "ai", "url", "db", "api", "png", "jpg", "jpeg", "webp",
 }
 
 
@@ -186,13 +198,19 @@ def validate_image_answer(
                 if not re.search(neg_pat, ans_low):
                     bad_words.append(term.upper() if len(term) <= 4 else term.title())
 
-    # 2. Catch unfamiliar capitalized proper nouns / acronyms absent from facts & prose whitelist
-    for tok in re.findall(r"\b(?:[A-Z][a-zA-Z]{2,}|[A-Z]{2,})\b", ans):
+    # 2. Catch unfamiliar proper nouns / ALL-CAPS acronyms absent from facts & prose whitelist.
+    #    Skip sentence-initial Title-case words (commonly verbs/determiners like "Observe", "Based").
+    for m_tok in re.finditer(r"\b(?:[A-Z][a-zA-Z]{2,}|[A-Z]{2,})\b", ans):
+        tok = m_tok.group(0)
         low = tok.lower()
-        if low in _SAFE_PROSE_WORDS:
+        if low in _SAFE_PROSE_WORDS or low in grounded_corpus:
             continue
-        if low in grounded_corpus:
-            continue
+        is_all_caps = tok.isupper() and len(tok) >= 2
+        if not is_all_caps:
+            prefix = ans[: m_tok.start()]
+            # Sentence start or bullet/newline start -> ignore non-acronym capitalized words
+            if not prefix or re.search(r"(?:^|[.!?\n:-]\s*)$", prefix):
+                continue
         if tok not in bad_words:
             bad_words.append(tok)
 

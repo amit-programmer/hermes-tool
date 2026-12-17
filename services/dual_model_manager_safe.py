@@ -59,10 +59,12 @@ from services.universal_code_templates import get_template
 
 NONTECH_MAX_TOKENS = 300
 CODING_MAX_TOKENS = 800
-VISION_MAX_TOKENS = 512
-VISION_N_CTX = 4096
+VISION_MAX_TOKENS = 256
+VISION_N_CTX = 2048
+VISION_TEMPERATURE = 0.1
 VISION_TIMEOUT_SEC = float(os.getenv("VISION_TIMEOUT_SEC", "90"))
-VISION_IDLE_UNLOAD_SEC = float(os.getenv("VISION_IDLE_UNLOAD_SEC", "60"))
+VISION_IDLE_TIMEOUT = float(os.getenv("VISION_IDLE_TIMEOUT", "300"))
+VISION_IDLE_UNLOAD_SEC = VISION_IDLE_TIMEOUT
 CODING_REPEAT_PENALTY = 1.05
 NONTECH_REPEAT_PENALTY = 1.15
 
@@ -508,8 +510,9 @@ class DualModelManagerSafe:
         history: Optional[List[dict]] = None,
         history_text: str = "",
         doc_text: str = "",
+        allow_continue: bool = True,
     ) -> str:
-        """Qwen ChatML generation capped at 300 max_tokens, repeat_penalty=1.15, repeat stop & smart continue."""
+        """Qwen ChatML generation capped at 300 max_tokens, repeat_penalty=1.15, repeat stop & optional continue."""
         hist_list = _parse_history_lines(history=history, history_text=history_text)
         eff_tokens = min(max(int(max_tokens or NONTECH_MAX_TOKENS), NONTECH_MAX_TOKENS), NONTECH_MAX_TOKENS)
         qwen_prompt, stops = build_qwen_prompt(hist_list, prompt, doc_text=doc_text)
@@ -531,7 +534,7 @@ class DualModelManagerSafe:
                 )
                 raw_no_tok = _SPECIAL.sub("", clean_special_leaks(raw)).strip()
                 text = dedup_repeated_lines(clean_nontech_output(raw))
-                if not has_repeated_line(raw_no_tok) and is_truncated_v2(raw_no_tok, "nontech"):
+                if allow_continue and not has_repeated_line(raw_no_tok) and is_truncated_v2(raw_no_tok, "nontech"):
                     logger.info("[AutoContinue-NonTech] Output truncated cleanly; running 1 deduplicated continue pass...")
                     cont_prompt = build_continue_prompt_v2("nontech", text, prompt)
                     extra = await asyncio.to_thread(
@@ -836,19 +839,19 @@ class DualModelManagerSafe:
                 self._active_ops = max(0, self._active_ops - 1)
 
     async def unload_if_vision_idle(self) -> bool:
-        """Auto-unload Qwen2-VL-2B if idle >= VISION_IDLE_UNLOAD_SEC (default 60s) to free RAM for chat."""
+        """Auto-unload Qwen2-VL-2B if idle >= VISION_IDLE_TIMEOUT (default 300s / 5 min) to keep consecutive calls fast."""
         if self.current_type != "vision" or self.is_busy:
             return False
         idle_for = time.time() - (self._last_vision_used_at or 0.0)
-        if idle_for < VISION_IDLE_UNLOAD_SEC:
+        if idle_for < VISION_IDLE_TIMEOUT:
             return False
         async with self.gen_lock:
             if self.current_type != "vision" or self._swapping:
                 return False
-            if (time.time() - (self._last_vision_used_at or 0.0)) < VISION_IDLE_UNLOAD_SEC:
+            if (time.time() - (self._last_vision_used_at or 0.0)) < VISION_IDLE_TIMEOUT:
                 return False
             await asyncio.to_thread(self._unload_current_sync)
-            logger.info("[VisionAutoUnload] Unloaded Qwen2-VL-2B after 60s idle.")
+            logger.info("[VisionAutoUnload] Unloaded Qwen2-VL-2B after 300s idle.")
             return True
 
     async def ingest_vision_once(
@@ -857,15 +860,12 @@ class DualModelManagerSafe:
         ingest_prompt: str,
         max_tokens: int = VISION_MAX_TOKENS,
         timeout_sec: float = VISION_TIMEOUT_SEC,
+        temperature: float = VISION_TEMPERATURE,
     ) -> dict:
         """
-        Deep Ingest once with Qwen2-VL-2B under all 6 CPU rules:
-        1) Single-slot swap (unloads chat/coding before loading vision)
-        2) Lazy load on upload only -> unloads IMMEDIATELY in finally block
-        3) Caller passes <=1024px normalized image data URIs
-        4) Max 1 concurrent vision job via vision_semaphore
-        5) Hash caching handled upstream in extract endpoint/Neon
-        6) 90s timeout -> returns {'ok': False, 'timed_out': True, 'error': 'try again with smaller file'}
+        Deep Ingest once with Qwen2-VL-2B (n_ctx=2048, max_tokens=256, temp=0.1, AutoContinue OFF):
+        - Single-slot swap + Semaphore(1) + 90s timeout
+        - Stays warm for VISION_IDLE_TIMEOUT (300s) instead of unloading immediately after every call
         """
         urls = [u for u in (image_data_urls or []) if u][:6]
         if not urls:
@@ -886,13 +886,12 @@ class DualModelManagerSafe:
                                 llm.create_chat_completion,
                                 messages=[{"role": "user", "content": content_blocks}],
                                 max_tokens=min(int(max_tokens or VISION_MAX_TOKENS), VISION_MAX_TOKENS),
-                                temperature=0.1,
+                                temperature=VISION_TEMPERATURE if temperature is None else float(temperature),
                             )
                             self._last_vision_used_at = time.time()
+                            self._schedule_vision_unload()
                             return (res["choices"][0]["message"].get("content") or "").strip()
                         finally:
-                            # Rule 2: Kaam khatam hote hi vision model RAM se unload karo
-                            await asyncio.to_thread(self._unload_current_sync)
                             self._active_ops = max(0, self._active_ops - 1)
 
                 txt = await asyncio.wait_for(_run_job(), timeout=float(timeout_sec or VISION_TIMEOUT_SEC))
@@ -953,8 +952,9 @@ class DualModelManagerSafe:
         res = await self.ingest_vision_once(
             [image_data_url],
             f"Answer concisely in clear Hinglish/English based on the image.\nQuestion: {prompt}",
-            max_tokens=min(int(max_tokens or 256), VISION_MAX_TOKENS),
+            max_tokens=min(int(max_tokens or VISION_MAX_TOKENS), VISION_MAX_TOKENS),
             timeout_sec=VISION_TIMEOUT_SEC,
+            temperature=VISION_TEMPERATURE,
         )
         if res.get("ok") and res.get("text"):
             return res["text"]
@@ -997,7 +997,10 @@ __all__ = [
     "MODELS",
     "VISION_MMPROJ",
     "VISION_N_CTX",
+    "VISION_MAX_TOKENS",
+    "VISION_TEMPERATURE",
     "VISION_TIMEOUT_SEC",
+    "VISION_IDLE_TIMEOUT",
     "VISION_IDLE_UNLOAD_SEC",
     "needs_vision_model",
     "DualModelManagerSafe",

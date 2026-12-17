@@ -186,6 +186,7 @@ from services.universal_ingest import (
     ingest_image_bytes,
     ingest_video_bytes,
 )
+from services.vision_pipeline import check_image_mismatch, classify_image_type
 from services.web_both import (
     format_web_context,
     format_web_sources,
@@ -632,7 +633,8 @@ async def handle_chat(
     )
     has_doc = bool(doc_text)
     is_media_ctx = cache_cat in ("image", "video")
-    route = identify_message(msg, has_doc=has_doc)
+    # Fix 2: Check image BEFORE text checks; route='vision' when image active
+    route = "vision" if cache_cat == "image" else identify_message(msg, has_doc=has_doc)
     want = _resolve_chat_intent(msg, cache_cat)
     skip_greeting = (want == "coding") or has_doc
 
@@ -672,16 +674,20 @@ async def handle_chat(
                 if voice_hits:
                     return "Voice wala feature / project PDF me:\n" + "\n".join(f"- {v}" for v in voice_hits)
 
-    # 2C. Deterministic Media / Image Facts JSON (Type 6) & Absent-Fact Guard (Type 8)
+    # 2C. Deterministic Media / Image Facts JSON (Type 6), Absent-Fact Guard (Type 8), & Mismatch Guard
     facts_json = extract_facts_json_from_doc(doc_text) if has_doc else None
+    img_type = classify_image_type(msg, doc_text, facts_json) if cache_cat == "image" else ""
     if has_doc and is_image_json_request(msg, doc_text):
         return format_image_json_response(facts_json, doc_text)
     if cache_cat == "image":
+        mismatch_reply = check_image_mismatch(msg, doc_text, facts_json)
+        if mismatch_reply:
+            return mismatch_reply
         missing_reply = check_missing_fact_question(msg, facts_json, doc_text)
         if missing_reply:
             return missing_reply
 
-    # 3. Dual Router + Category-Isolated Full-Prompt Cache (chat/doc/image separated + doc_hash included)
+    # 3. Dual Router + Hash-Scoped Cache (never hit cache without image_hash/doc_hash)
     reason_txt = (feedback_reason or "").strip()
     if not reason_txt and session_id:
         pending_corr = get_session_correction(session_id)
@@ -703,11 +709,15 @@ async def handle_chat(
         gen_doc_base = f"{doc_text}\n\n{g_block}".strip() if doc_text else g_block
 
     live_web = (want == "nontech") and (not has_doc) and needs_fresh_web(msg)
-    effective_max = 800 if want == "coding" else 300
-    scoped_msg = get_cache_key(
-        want, msg, effective_max, doc_hash=doc_hash, category=cache_cat
-    )
-    cache_allowed = is_cache_enabled() and not retry and not live_web and not has_doc and not reason_txt
+    effective_max = 800 if want == "coding" else (256 if cache_cat == "image" else 300)
+    if cache_cat == "image" and doc_hash:
+        q_hash = hashlib.sha256(msg.strip().encode("utf-8")).hexdigest()[:16]
+        scoped_msg = f"{doc_hash}:{img_type}:{q_hash}"
+    else:
+        scoped_msg = get_cache_key(
+            want, msg, effective_max, doc_hash=doc_hash, category=cache_cat
+        )
+    cache_allowed = is_cache_enabled() and not retry and not live_web and not reason_txt and (not has_doc or bool(doc_hash))
 
     if cache_allowed:
         cached = cache_manager.get(scoped_msg)
@@ -804,7 +814,7 @@ async def handle_chat(
                     try:
                         if is_media_ctx and needs_vision_model(gen_msg, doc_text):
                             thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash)
-                            logger.info("Escalating visual aesthetic/scene query lazily to Moondream2 Vision...")
+                            logger.info("Escalating visual aesthetic/scene query lazily to Qwen2-VL-2B Vision...")
                             used_vision_model = True
                             ans = await safe_dual_manager.generate_vision_safe(
                                 gen_msg,
@@ -813,17 +823,19 @@ async def handle_chat(
                                 max_tokens=256,
                             )
                         else:
+                            nt_kwargs = {"allow_continue": False} if cache_cat == "image" else {}
                             ans = await safe_dual_manager.generate_nontech_v2(
                                 gen_msg,
                                 max_tokens=effective_max,
                                 history=bounded_history,
                                 history_text=history_text,
                                 doc_text=merged_doc,
+                                **nt_kwargs,
                             )
                             if cache_cat == "image" and ans:
                                 ok_facts, bad_words = validate_image_answer(ans, doc_text, msg)
                                 if not ok_facts:
-                                    logger.warning(f"[ImageGuard] Hallucinated entities {bad_words} outside facts; regenerating strictly...")
+                                    logger.warning(f"[ImageGuard] Hallucinated entities {bad_words} outside facts; regenerating strictly (max 1)...")
                                     strict_p = build_strict_image_regen_prompt(gen_msg, doc_text, bad_words)
                                     retry_ans = await safe_dual_manager.generate_nontech_v2(
                                         strict_p,
@@ -831,6 +843,7 @@ async def handle_chat(
                                         history=[],
                                         history_text="",
                                         doc_text=merged_doc,
+                                        allow_continue=False,
                                     )
                                     ok_retry, _ = validate_image_answer(retry_ans, doc_text, msg)
                                     ans = retry_ans if (ok_retry and retry_ans) else build_grounded_fallback_answer(facts_json, doc_text, msg)
@@ -860,7 +873,7 @@ async def handle_chat(
 
         history_ans = (ans or "").split("\nSources")[0].strip()
         elapsed_ms = int((time.time() - t_chat_start) * 1000)
-        model_label = "Moondream2" if used_vision_model else ("Granite-3B" if want == "coding" else "Qwen-1.5B")
+        model_label = "Qwen2-VL-2B" if used_vision_model else ("Granite-3B" if want == "coding" else "Qwen-1.5B")
         # P2: Non-blocking DB write so Neon latency/failure never slows or breaks chat
         asyncio.create_task(
             asyncio.to_thread(

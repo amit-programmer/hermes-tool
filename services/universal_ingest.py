@@ -15,7 +15,12 @@ from typing import Any, Dict, List, Optional
 
 from PIL import Image
 
-from services.dual_model_manager_safe import VISION_TIMEOUT_SEC, safe_dual_manager
+from services.dual_model_manager_safe import (
+    VISION_MAX_TOKENS,
+    VISION_TEMPERATURE,
+    VISION_TIMEOUT_SEC,
+    safe_dual_manager,
+)
 from services.image_analyzer import (
     _cap_image_size,
     analyze_image_pil_and_bgr,
@@ -23,6 +28,13 @@ from services.image_analyzer import (
     make_media_thumbnail_b64,
 )
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
+from services.vision_pipeline import (
+    build_vision_prompt_for_type,
+    classify_image_type,
+    ocr_image,
+    summarize_text_heavy_ocr,
+    validate_vision_output,
+)
 
 UNIVERSAL_VISION_PROMPT = """Analyze this visual input deeply and accurately. Return ONLY valid JSON with these keys:
 {
@@ -97,17 +109,29 @@ async def ingest_image_bytes(
 
     capped = _cap_image_size(pil_orig, 1024)
     base_facts = analyze_image_pil_and_bgr(capped)
+    ocr_str, ocr_words = ocr_image(pil_orig)
+    combined_ocr = ocr_str or base_facts.get("text", "")
     fj = base_facts.get("facts_json") or {}
+    img_type = classify_image_type("", combined_ocr, fj)
+    chunk_summary = summarize_text_heavy_ocr(combined_ocr) if len(combined_ocr) > 1500 else ""
+
     thumb_uri = make_media_thumbnail_b64(capped, max_dim=1024)
     small_thumb_uri = make_media_thumbnail_b64(capped, max_dim=384)
 
+    typed_prompt = build_vision_prompt_for_type(
+        img_type,
+        user_prompt="Return ONLY valid JSON with summary, texts, objects, icons, colors, layout, not_visible.",
+        ocr_text=chunk_summary or combined_ocr,
+    )
     vision_res = await safe_dual_manager.ingest_vision_once(
         [thumb_uri],
-        UNIVERSAL_VISION_PROMPT,
-        max_tokens=512,
+        typed_prompt,
+        max_tokens=VISION_MAX_TOKENS,
         timeout_sec=VISION_TIMEOUT_SEC,
+        temperature=VISION_TEMPERATURE,
     )
-    vjson = _parse_json_object(vision_res.get("text", "")) if vision_res.get("ok") else None
+    raw_vision_text = validate_vision_output(vision_res.get("text", ""), ocr_words) if vision_res.get("ok") else ""
+    vjson = _parse_json_object(raw_vision_text) if raw_vision_text else None
 
     not_vis: List[str] = []
     if fj.get("specific_db") == "NOT MENTIONED":
@@ -130,7 +154,8 @@ async def ingest_image_bytes(
 
     universal_json: Dict[str, Any] = {
         "file_type": "image",
-        "summary": (vjson or {}).get("summary") or f"Image ({capped.width}x{capped.height}px, {img_format}): {base_facts.get('text') or base_facts.get('shape')}",
+        "image_type": img_type,
+        "summary": (vjson or {}).get("summary") or (chunk_summary[:260] if chunk_summary else f"Image ({capped.width}x{capped.height}px, {img_format}): {combined_ocr[:140] or base_facts.get('shape')}"),
         "texts": _dedup_str_list(fj.get("positioned_labels") or fj.get("labels") or [], (vjson or {}).get("texts") or []),
         "objects": _dedup_str_list(
             (vjson or {}).get("objects") or [],
@@ -151,6 +176,8 @@ async def ingest_image_bytes(
         "layout": (vjson or {}).get("layout") or layout_str,
         "transcript": "",
         "timeline": "",
+        "chunk_summary": chunk_summary,
+        "vision_model": "Qwen2-VL-2B" if vjson else "baseline",
         "not_visible": _dedup_str_list(not_vis, (vjson or {}).get("not_visible") or []),
         # Compatibility metadata for deterministic guards & code replication
         "title": fj.get("title", "NOT MENTIONED"),
