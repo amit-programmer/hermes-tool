@@ -174,6 +174,8 @@ from services.image_qa_guard import (
     build_grounded_fallback_answer,
     build_strict_image_regen_prompt,
     check_missing_fact_question,
+    classify_question_type,
+    detect_triggered_update_field,
     extract_facts_json_from_doc,
     extract_requested_json_keys,
     format_image_json_response,
@@ -189,8 +191,9 @@ from services.universal_ingest import (
     ingest_audio_bytes,
     ingest_image_bytes,
     ingest_video_bytes,
+    re_extract_only,
 )
-from services.vision_pipeline import check_image_mismatch, classify_image_type
+from services.vision_pipeline import check_image_mismatch, classify_image_type, sanitize_vision_text
 from services.web_both import (
     format_web_context,
     format_web_sources,
@@ -709,15 +712,20 @@ async def handle_chat(
         guidance_lines.append(f"USER CORRECTION FOR THIS RETRY (MUST FOLLOW): {reason_txt}")
     gen_msg = f"{msg}\n\n[Apply User Feedback Fix: {reason_txt}]" if reason_txt else msg
     gen_doc_base = doc_text
+    if cache_cat == "image" and isinstance(facts_json, dict):
+        ts_meta = facts_json.get("type_style") if isinstance(facts_json.get("type_style"), dict) else {}
+        if ts_meta.get("is_colored") is False:
+            gen_doc_base = f"{gen_doc_base}\n[COLOR FACT: is_colored=false (black-white monochrome image), exact clothing/jacket color cannot be known.]".strip()
     if guidance_lines:
         g_block = "USER STYLE & FEEDBACK RULES:\n" + "\n".join(guidance_lines)
-        gen_doc_base = f"{doc_text}\n\n{g_block}".strip() if doc_text else g_block
+        gen_doc_base = f"{gen_doc_base}\n\n{g_block}".strip() if gen_doc_base else g_block
 
     live_web = (want == "nontech") and (not has_doc) and needs_fresh_web(msg)
-    effective_max = 800 if want == "coding" else (256 if cache_cat == "image" else 300)
-    if cache_cat == "image" and doc_hash:
+    effective_max = 800 if want == "coding" else (180 if cache_cat == "image" else 300)
+    if cache_cat == "image" and (doc_hash or (facts_json or {}).get("image_hash")):
         q_hash = hashlib.sha256(msg.strip().encode("utf-8")).hexdigest()[:16]
-        scoped_msg = f"{doc_hash}:{img_type}:{q_hash}"
+        scoped_img_h = (facts_json or {}).get("image_hash") or doc_hash
+        scoped_msg = f"{scoped_img_h}:{classify_question_type(msg)}:{q_hash}"
     else:
         scoped_msg = get_cache_key(
             want, msg, effective_max, doc_hash=doc_hash, category=cache_cat
@@ -818,21 +826,22 @@ async def handle_chat(
 
                     try:
                         if requested_json_keys:
-                            # Fix 6: Do NOT copy stored JSON when specific keys are requested; enforce exact keys
+                            # Fix 6: Enforce ONLY user-requested keys without injecting conflicting system schemas or File: app.py
                             schema_prompt = (
                                 f"{gen_msg}\n\n"
                                 f"[STRICT JSON SCHEMA: Return ONLY valid JSON with EXACTLY these keys: {', '.join(requested_json_keys)}. "
-                                "No extra keys, no prose outside JSON.]"
+                                "If any key is unclear or uncolored, set value to 'not clearly visible'. No extra keys, no prose outside JSON.]"
                             )
                             thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash) if cache_cat == "image" else ""
-                            if thumb_b64:
+                            is_v3_depth = isinstance(facts_json, dict) and facts_json.get("schema_version") == "v3"
+                            if thumb_b64 and not is_v3_depth:
                                 used_vision_model = True
                                 raw_j = await safe_dual_manager.generate_vision_safe(
-                                    schema_prompt, image_data_url=thumb_b64, doc_facts=merged_doc, max_tokens=256
+                                    schema_prompt, image_data_url=thumb_b64, doc_facts=merged_doc, max_tokens=180
                                 )
                             else:
                                 raw_j = await safe_dual_manager.generate_nontech_v2(
-                                    schema_prompt, max_tokens=256, history=[], history_text="", doc_text=merged_doc, allow_continue=False
+                                    schema_prompt, max_tokens=180, history=[], history_text="", doc_text=merged_doc, allow_continue=False
                                 )
                             ok_schema, parsed_j = validate_json_keys_strict(raw_j, requested_json_keys)
                             if not ok_schema:
@@ -841,25 +850,61 @@ async def handle_chat(
                                     f"Original task: {msg}"
                                 )
                                 raw_j2 = await safe_dual_manager.generate_vision_safe(
-                                    retry_schema_p, image_data_url=thumb_b64, doc_facts=merged_doc, max_tokens=256
-                                ) if thumb_b64 else await safe_dual_manager.generate_nontech_v2(
-                                    retry_schema_p, max_tokens=256, history=[], history_text="", doc_text=merged_doc, allow_continue=False
+                                    retry_schema_p, image_data_url=thumb_b64, doc_facts=merged_doc, max_tokens=180
+                                ) if (thumb_b64 and not is_v3_depth) else await safe_dual_manager.generate_nontech_v2(
+                                    retry_schema_p, max_tokens=180, history=[], history_text="", doc_text=merged_doc, allow_continue=False
                                 )
                                 ok_schema2, parsed_j2 = validate_json_keys_strict(raw_j2, requested_json_keys)
                                 parsed_final = parsed_j2 if ok_schema2 else (parsed_j2 or parsed_j)
                             else:
                                 parsed_final = parsed_j
                             ans = format_strict_json_answer(parsed_final, requested_json_keys, fallback_json=facts_json)
-                        elif is_media_ctx and needs_vision_model(gen_msg, doc_text):
+                        elif is_media_ctx and (
+                            detect_triggered_update_field(gen_msg, facts_json)
+                            or needs_vision_model(gen_msg, doc_text)
+                        ):
                             thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash)
-                            if thumb_b64:
+                            trig_field = detect_triggered_update_field(msg, facts_json) if cache_cat == "image" else None
+                            if (
+                                thumb_b64
+                                and isinstance(facts_json, dict)
+                                and facts_json.get("schema_version") == "v3"
+                                and trig_field
+                            ):
+                                logger.info(f"[DepthUpdate v3] Cropped re-extract for field='{trig_field}'...")
+                                updated_fj, updated_doc = await re_extract_only(trig_field, thumb_b64, facts_json, msg)
+                                facts_json = updated_fj
+                                merged_doc = updated_doc
+                                if session_id:
+                                    try:
+                                        sess_u = session_memory_store.get_or_create(session_id)
+                                        upd_fname = (facts_json.get("meta") or {}).get("filename") or "updated_image"
+                                        sess_u.pin_document(
+                                            filename=upd_fname,
+                                            extracted_text=updated_doc,
+                                            summary=str(facts_json.get("summary") or "")[:200],
+                                            size_kb=0.0,
+                                        )
+                                        new_dh = hashlib.sha256(f"DOCUMENT: {upd_fname}\n{updated_doc[:8000]}".encode("utf-8")).hexdigest()[:16]
+                                        save_session_media_thumb(session_id, thumb_b64, doc_hash=new_dh)
+                                    except Exception:
+                                        pass
+                                ans = await safe_dual_manager.generate_nontech_v2(
+                                    gen_msg,
+                                    max_tokens=effective_max,
+                                    history=bounded_history,
+                                    history_text=history_text,
+                                    doc_text=merged_doc,
+                                    allow_continue=False,
+                                )
+                            elif thumb_b64:
                                 logger.info("Routing visual chat query directly to Qwen2-VL-2B Vision with image...")
                                 used_vision_model = True
                                 ans = await safe_dual_manager.generate_vision_safe(
                                     gen_msg,
                                     image_data_url=thumb_b64,
                                     doc_facts=merged_doc,
-                                    max_tokens=256,
+                                    max_tokens=120,
                                 )
                             else:
                                 ans = await safe_dual_manager.generate_nontech_v2(
@@ -914,7 +959,9 @@ async def handle_chat(
                 pass
 
         ans = sanitize_assistant_output(ans)
-        if ans and ("```" in ans or want == "coding") and "**File:**" not in ans and not is_big_code_request(msg):
+        if cache_cat == "image" and ans:
+            ans = sanitize_vision_text(ans)
+        if ans and want == "coding" and "**File:**" not in ans and not is_big_code_request(msg):
             ans = format_code_with_filename(ans, msg)
         if cache_allowed and ans:
             cache_manager.set(scoped_msg, ans)
@@ -2376,8 +2423,8 @@ async def extract_file_endpoint(
                     pass
             return JSONResponse(status_code=400, content={"success": False, "error": f"Security Block: {sec_msg}", "extracted_text": ""})
 
-        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check (v2 schema; invalidate stale baseline entries)
-        cached_res = get_from_cache(cache_name_key, "extract_v2")
+        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check (v3 10-section schema; invalidate stale entries)
+        cached_res = get_from_cache(cache_name_key, "extract_v3")
         if cached_res and isinstance(cached_res, dict):
             ext_txt_c = cached_res.get("extracted_text", "")
             d_type_c = classify_doc_type(filename, ext_txt_c)
@@ -2430,7 +2477,7 @@ async def extract_file_endpoint(
                     neon_res["session_id"] = session_id
                     neon_res["pinned_to_session"] = True
                     neon_res["doc_id"] = pinned_doc.doc_id
-                save_to_cache(cache_name_key, "extract_v2", neon_res)
+                save_to_cache(cache_name_key, "extract_v3", neon_res)
                 return JSONResponse(status_code=200, content=neon_res)
             logger.info(f"[CacheVersioning] Ignoring stale/baseline Neon entry for '{filename}' ({content_hash}); auto re-ingesting...")
 
@@ -2456,9 +2503,9 @@ async def extract_file_endpoint(
             res["pinned_to_session"] = True
             res["doc_id"] = pinned_doc.doc_id
 
-        # 5. STEP 4: Cache the extraction scoped by content hash (v2 namespace)
+        # 5. STEP 4: Cache the extraction scoped by content hash (v3 namespace)
         if res.get("success", True):
-            save_to_cache(cache_name_key, "extract_v2", res)
+            save_to_cache(cache_name_key, "extract_v3", res)
 
         resp_payload = {k: v for k, v in res.items() if k != "_thumbnail_b64"}
         return JSONResponse(status_code=200, content=resp_payload)

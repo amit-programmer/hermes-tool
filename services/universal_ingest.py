@@ -11,11 +11,12 @@ Models used (strict single-slot CPU swap):
 import io
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 
 from services.dual_model_manager_safe import (
+    VISION_CHAT_MAX_TOKENS,
     VISION_INGEST_TIMEOUT_SEC,
     VISION_MAX_TOKENS,
     VISION_TEMPERATURE,
@@ -30,23 +31,106 @@ from services.image_analyzer import (
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.vision_pipeline import (
     classify_image_type,
+    crop_image_for_field,
+    detect_faces_and_style,
+    image_hash,
     ocr_image,
+    sanitize_vision_text,
     summarize_text_heavy_ocr,
+    validate_depth_schema,
     validate_vision_output,
 )
 
-UNIVERSAL_VISION_PROMPT = """Look carefully at this image. Return ONLY valid JSON with these exact keys:
+UNIVERSAL_VISION_PROMPT = """Inspect this image and return ONLY valid JSON with these keys:
 {
-  "subject_type": "character|photo|illustration|diagram|document|screenshot|logo|meme",
-  "summary": "1-2 concise sentences describing what is visually shown",
-  "persons": [{"description": "appearance/face/expression", "hair": "hair color & style", "clothing": "outfit details", "accessories": "weapon/glasses/bag/etc."}],
-  "objects": ["visible physical objects, items, or weapons"],
-  "colors": ["background color", "main visible foreground/outfit colors"],
-  "text_present": true,
-  "texts": ["ONLY clearly readable text strings with position, or [] if no readable text"],
-  "layout": "where elements appear across top, left, center, right, bottom"
+  "type_style": {"subject_type": "character|illustration|photo|diagram|document|screenshot|logo|meme", "medium": "manga|anime|photo|diagram|digital", "shading": "ink hatching|flat|realistic"},
+  "summary": "1 concise factual sentence (no repeated dots)",
+  "summary_detail": "2-3 factual sentences covering scene, characters, objects, and composition",
+  "persons": [{"id": 1, "position": "center", "face": {"expression": "calm", "emotion": "neutral"}, "hair": {"color": "black", "style": "topknot bun or short"}, "clothing": {"description": "not clearly visible", "color": "unknown"}, "mark": "none visible", "action": "pose or hand gesture", "accessories": "none visible"}],
+  "objects": [{"name": "speech bubble", "position": "left", "count": 1}],
+  "colors": ["black", "white"],
+  "text_present": false,
+  "texts": [],
+  "layout": {"top": "", "left": "", "center": "", "right": "", "bottom": ""},
+  "identity_guess": {"name": "", "series": "", "brand": "", "confidence": 0.0},
+  "missing_fields": ["fields not clearly visible e.g. bubble_text, jacket_color"]
 }
-Rules: If no readable text exists, set "text_present": false and "texts": []. Never invent text, servers, or databases unless literally drawn."""
+Rules: NEVER invent text, HTML, or dots. If text is blurry/illegible, set text_present=false and texts=[]."""
+
+
+def needs_update(data: Optional[Dict[str, Any]], field: str) -> bool:
+    """Return True if `field` is in missing_fields or its per-field confidence is < 0.6."""
+    if not isinstance(data, dict) or not field:
+        return False
+    fn = str(field).lower()
+    missing_set = {str(x).lower() for x in (data.get("missing_fields") or [])}
+    if fn in missing_set:
+        return True
+    conf_map = data.get("confidence")
+    if isinstance(conf_map, dict):
+        if fn in conf_map:
+            return float(conf_map.get(fn) or 0.0) < 0.6
+        if isinstance(data.get("missing"), dict) and data["missing"].get(fn) is True:
+            return True
+    fmeta = (data.get("field_meta") or {}).get(fn) or {}
+    if isinstance(fmeta, dict) and fmeta:
+        return bool(fmeta.get("missing")) or float(fmeta.get("confidence") or 0.0) < 0.6
+    return float(data.get("overall_confidence") or 0.0) < 0.6
+
+
+def add_new_data(
+    data: Dict[str, Any], field: str, value: Any, confidence: float, source: str
+) -> Dict[str, Any]:
+    """Incrementally merge newly extracted field value/confidence/source and bump version."""
+    fn = str(field)
+    if fn == "hair" or fn == "mark" or fn == "action" or fn == "clothing" or fn == "accessories":
+        persons = list(data.get("persons") or [])
+        if not persons:
+            persons = [{"id": 1, "position": "center"}]
+        p0 = dict(persons[0]) if isinstance(persons[0], dict) else {"id": 1, "description": str(persons[0])}
+        p0[fn] = value
+        persons[0] = p0
+        data["persons"] = persons
+    elif fn == "weapon":
+        objs = list(data.get("objects") or [])
+        objs.append({"name": str(value)[:120], "position": "center", "count": 1})
+        data["objects"] = objs
+    elif fn == "character_name":
+        ig = dict(data.get("identity_guess") or {})
+        ig["name"] = str(value)[:120]
+        ig["confidence"] = round(float(confidence), 2)
+        data["identity_guess"] = ig
+    else:
+        data[fn] = value
+
+    conf_dict = data.setdefault("confidence", {}) if isinstance(data.get("confidence"), dict) else {}
+    conf_dict[fn] = round(float(confidence), 2)
+    data["confidence"] = conf_dict
+
+    src_dict = data.setdefault("source", {}) if isinstance(data.get("source"), dict) else {}
+    src_dict[fn] = source
+    data["source"] = src_dict
+
+    miss_dict = data.setdefault("missing", {}) if isinstance(data.get("missing"), dict) else {}
+    is_missing = float(confidence) < 0.6 or str(value).lower() in ("not visible", "not clearly visible", "none", "")
+    miss_dict[fn] = is_missing
+    data["missing"] = miss_dict
+
+    missing_fields = list(data.get("missing_fields") or [])
+    if not is_missing:
+        missing_fields = [m for m in missing_fields if str(m).lower() != fn.lower()]
+    elif fn not in missing_fields:
+        missing_fields.append(fn)
+    data["missing_fields"] = missing_fields
+
+    fmeta = data.setdefault("field_meta", {})
+    fmeta[fn] = {"value": value, "confidence": round(float(confidence), 2), "source": source, "missing": is_missing}
+
+    new_ver = int(data.get("version") or 1) + 1
+    data["version"] = new_ver
+    if isinstance(data.get("meta"), dict):
+        data["meta"]["version"] = new_ver
+    return data
 
 
 def _parse_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
@@ -92,35 +176,161 @@ def render_universal_media_doc(
     return "\n".join(lines)
 
 
+def _format_text_entry(t: Any) -> str:
+    return str(t.get("text", "")) if isinstance(t, dict) else str(t)
+
+
+def _format_obj_entry(o: Any) -> str:
+    if isinstance(o, dict):
+        pos = o.get("position") or ""
+        cnt = o.get("count", 1)
+        return f"{o.get('name', 'object')} ({pos}, x{cnt})".strip(" (,)")
+    return str(o)
+
+
+def render_image_facts_header(
+    universal_json: Dict[str, Any],
+    filename: str = "image",
+    dims: str = "",
+    size_kb: float = 0.0,
+) -> List[str]:
+    """Render clean human-readable [IMAGE FACTS] header aligned with v3 10-Section Depth JSON."""
+    ts = universal_json.get("type_style") if isinstance(universal_json.get("type_style"), dict) else {}
+    subj_type = universal_json.get("subject_type") or ts.get("subject_type") or "illustration"
+    texts = [_format_text_entry(t) for t in (universal_json.get("texts") or []) if _format_text_entry(t)]
+    persons = universal_json.get("persons") or []
+    objects = [_format_obj_entry(o) for o in (universal_json.get("objects") or []) if _format_obj_entry(o)]
+    colors = universal_json.get("colors") or []
+    style = ts or universal_json.get("style") or {}
+    missing = universal_json.get("missing_fields") or []
+    vm = universal_json.get("vision_model", "baseline")
+    ig = universal_json.get("identity_guess") or {}
+    ov_conf = universal_json.get("overall_confidence")
+    if ov_conf is None and isinstance(universal_json.get("confidence"), (int, float)):
+        ov_conf = universal_json["confidence"]
+    lines = [
+        f"### Image Document: `{filename}`",
+        f"- **Meta:** {dims or 'normalized'} | **File Size:** {size_kb:,} KB | **Version:** v{universal_json.get('version', 1)} | **Confidence:** {ov_conf or 0.6}",
+        f"- **Vision Engine:** {vm} | **Subject Type:** {subj_type} | **Colored:** {ts.get('is_colored', True)}",
+        "",
+        "[IMAGE FACTS]",
+        "IMAGE ANALYSIS (v3 3-Pass Depth Pipeline + Validation Gate):",
+        f"subject_type: {subj_type}",
+        f"type_style: {json.dumps(style, ensure_ascii=False)}",
+        f"summary: {universal_json.get('summary', '')}",
+        f"summary_detail: {universal_json.get('summary_detail', '')}",
+        f"text_present: {str(bool(universal_json.get('text_present'))).lower()}",
+        f"texts: {', '.join(texts) if texts else 'NONE'}",
+        f"colors: {', '.join(str(c) for c in colors)}",
+        f"objects: {', '.join(objects) if objects else 'NONE'}",
+        f"persons: {json.dumps(persons, ensure_ascii=False) if persons else 'NONE'}",
+        f"identity_guess: {json.dumps(ig, ensure_ascii=False) if ig else 'NONE'}",
+        f"missing_fields: {', '.join(missing) if missing else 'NONE'}",
+        f"layout: {json.dumps(universal_json.get('layout', ''), ensure_ascii=False)}",
+    ]
+    if subj_type == "diagram":
+        lines.extend(
+            [
+                f"frameworks: {', '.join(universal_json.get('frameworks') or []) or 'NONE'}",
+                f"arrows: {', '.join(universal_json.get('arrows') or []) or 'NONE'}",
+            ]
+        )
+    return lines
+
+
+def _normalize_persons(raw_persons: Any, has_face: bool = False) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if isinstance(raw_persons, list):
+        for idx, p in enumerate(raw_persons, start=1):
+            if not isinstance(p, dict):
+                out.append({
+                    "id": idx, "position": "center",
+                    "face": {"expression": str(p), "emotion": "neutral"},
+                    "hair": {"color": "unknown", "style": "unknown"},
+                    "clothing": {"description": "not clearly visible", "color": "unknown"},
+                    "mark": "none visible", "action": "unknown", "accessories": "none visible",
+                })
+                continue
+            out.append({
+                "id": p.get("id", idx),
+                "position": p.get("position", "center"),
+                "face": p.get("face") if isinstance(p.get("face"), dict) else {"expression": str(p.get("face") or p.get("description") or "visible"), "emotion": "neutral"},
+                "hair": p.get("hair", "unknown"),
+                "clothing": p.get("clothing", "not clearly visible"),
+                "mark": p.get("mark", "none visible"),
+                "action": p.get("action", "unknown"),
+                "accessories": p.get("accessories", "none visible"),
+            })
+    if not out and has_face:
+        out.append({
+            "id": 1, "position": "center",
+            "face": {"expression": "visible", "emotion": "neutral"},
+            "hair": {"color": "unknown", "style": "unknown"},
+            "clothing": {"description": "not clearly visible", "color": "unknown"},
+            "mark": "none visible", "action": "unknown", "accessories": "none visible",
+        })
+    return out
+
+
+def _normalize_objects(raw_objs: List[Any], has_bubble: bool = False, extra_shape: str = "") -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for item in (raw_objs or []):
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            pos = str(item.get("position") or "center").strip()
+            cnt = int(item.get("count") or 1)
+        else:
+            name = str(item).strip()
+            pos = "left" if "bubble" in name.lower() else "center"
+            cnt = 1
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            out.append({"name": name, "position": pos, "count": cnt})
+    if has_bubble and not any("bubble" in o["name"].lower() for o in out):
+        out.append({"name": "speech bubble", "position": "left", "count": 1})
+    if extra_shape and extra_shape not in ("", "no circle detected") and extra_shape.lower() not in seen:
+        out.append({"name": extra_shape, "position": "center", "count": 1})
+    return out
+
+
 async def ingest_image_bytes(
     filename: str, file_bytes: bytes, size_kb: float = 0.0
 ) -> Dict[str, Any]:
     """
-    Universal Image Deep Ingest (v2):
-    1. Normalize image (<=512px for fast Qwen2-VL-2B encode + <=1024px for crisp OCR gate)
-    2. VL-FIRST: Qwen2-VL-2B generates generic visual JSON (subject_type, persons, objects, colors, layout)
-    3. OCR Gate: drop low-confidence (<65) / noise; if no readable text -> text_present=False, texts=[]
-    4. Diagram fields (clients/server/frameworks/storage/arrows/db) attached ONLY if subject_type == 'diagram'
+    Universal Image Deep Ingest (3-Pass 10-Section Depth Pipeline + Validation Gate):
+    - Pass 1 (Code): image_hash, dims/format, monochrome/is_colored + color %, Haar face_boxes, >2 char OCR gate
+    - Pass 2 (Vision): type_style, summary (1-line + detail), persons, objects, identity_guess, missing_fields
+    - Pass 3 (Cropped Vision/OCR): face crop (hair/mark/expression/action) & left bubble crop (2x OCR)
     """
+    img_h = image_hash(file_bytes)
     pil_orig = Image.open(io.BytesIO(file_bytes))
     orig_w, orig_h = pil_orig.size
     img_format = pil_orig.format or "IMAGE"
     img_mode = pil_orig.mode
 
+    # Pass 1: Code-only fast facts (hash, size, colors %, is_colored, face_boxes, OCR > 2 chars)
     capped = _cap_image_size(pil_orig, 1024)
-    # Strict OCR confidence gate (>=65) runs first as text ground truth
-    ocr_str, ocr_words = ocr_image(pil_orig, min_conf=65.0)
+    face_info = detect_faces_and_style(capped)
+    has_face = bool(face_info["has_face"])
+
+    ocr_str, ocr_words = ocr_image(pil_orig, min_conf=55.0)
     base_facts = analyze_image_pil_and_bgr(capped)
-    combined_ocr = ocr_str or base_facts.get("text", "")
     fj = base_facts.get("facts_json") or {}
+    base_ocr = base_facts.get("text", "")
+    if sum(1 for c in base_ocr if c.isalnum()) <= 2:
+        base_ocr = ""
+    combined_ocr = ocr_str or base_ocr
     chunk_summary = summarize_text_heavy_ocr(combined_ocr) if len(combined_ocr) > 1500 else ""
 
-    # 512px VL image cuts CLIP encode time ~3x on CPU (avoids 44s+ timeout!)
     vl_thumb_uri = make_media_thumbnail_b64(capped, max_dim=512)
     chat_thumb_uri = make_media_thumbnail_b64(capped, max_dim=512)
 
-    ocr_hint = chunk_summary or combined_ocr or "NONE (set text_present=false, texts=[])"
-    vl_prompt = f"{UNIVERSAL_VISION_PROMPT}\nVerified OCR hint: {ocr_hint[:900]}"
+    # Pass 2: Small global vision call (NO noisy 'vw' hint)
+    vl_prompt = UNIVERSAL_VISION_PROMPT
+    if len(combined_ocr) >= 6:
+        vl_prompt += f"\nVerified OCR Text (ground truth): {(chunk_summary or combined_ocr)[:800]}"
+
     vision_res = await safe_dual_manager.ingest_vision_once(
         [vl_thumb_uri],
         vl_prompt,
@@ -128,74 +338,212 @@ async def ingest_image_bytes(
         timeout_sec=VISION_INGEST_TIMEOUT_SEC,
         temperature=VISION_TEMPERATURE,
     )
-    raw_vision_text = validate_vision_output(vision_res.get("text", ""), ocr_words) if vision_res.get("ok") else ""
+    raw_vision_text = sanitize_vision_text(validate_vision_output(vision_res.get("text", ""), ocr_words)) if vision_res.get("ok") else ""
     vjson = _parse_json_object(raw_vision_text) if raw_vision_text else None
     vision_ok = bool(vision_res.get("ok") and raw_vision_text)
 
+    if vision_ok:
+        v_ts = (vjson or {}).get("type_style") if isinstance((vjson or {}).get("type_style"), dict) else {}
+        probe_check = {
+            "summary": (vjson or {}).get("summary") or raw_vision_text,
+            "persons": (vjson or {}).get("persons") or [],
+            "subject_type": (vjson or {}).get("subject_type") or v_ts.get("subject_type") or "",
+        }
+        ok_probe, probe_reasons, _ = validate_depth_schema(probe_check, has_face=has_face)
+        if any(r in probe_reasons for r in ("dot_slash_collapse", "prompt_or_html_leak")):
+            vision_res2 = await safe_dual_manager.ingest_vision_once(
+                [vl_thumb_uri],
+                "Describe the subject, hair, clothing, objects, colors, and style concisely in 1 clean JSON object.",
+                max_tokens=VISION_CHAT_MAX_TOKENS,
+                timeout_sec=VISION_TIMEOUT_SEC,
+                temperature=0.0,
+            )
+            rt2 = sanitize_vision_text(vision_res2.get("text", "")) if vision_res2.get("ok") else ""
+            vj2 = _parse_json_object(rt2) if rt2 else None
+            if rt2 and validate_depth_schema({"summary": (vj2 or {}).get("summary") or rt2}, has_face=False)[0]:
+                raw_vision_text, vjson, vision_ok = rt2, vj2, True
+            else:
+                raw_vision_text, vjson, vision_ok = "", None, False
+
     prelim_type = classify_image_type("", combined_ocr, fj)
-    raw_subj = str((vjson or {}).get("subject_type") or "").strip().lower()
+    v_ts = (vjson or {}).get("type_style") if isinstance((vjson or {}).get("type_style"), dict) else {}
+    raw_subj = str((vjson or {}).get("subject_type") or v_ts.get("subject_type") or "").strip().lower()
     if raw_subj in ("character", "photo", "illustration", "diagram", "document", "screenshot", "logo", "meme", "anime"):
-        subj_type = "character" if raw_subj == "anime" else raw_subj
+        subj_type = "illustration" if raw_subj == "anime" else raw_subj
+    elif has_face:
+        subj_type = "illustration" if face_info["is_monochrome"] else "photo"
     elif prelim_type == "diagram":
         subj_type = "diagram"
     elif prelim_type == "text_heavy":
         subj_type = "document"
-    elif prelim_type == "logo_banner":
+    elif prelim_type == "logo_banner" and not face_info["bubble_box"]:
         subj_type = "logo"
+    elif face_info["bubble_box"]:
+        subj_type = "illustration"
     else:
         subj_type = prelim_type
 
-    # OCR-gated texts list: NEVER inject garbage lines into non-text illustrations
+    persons = _normalize_persons((vjson or {}).get("persons"), has_face=has_face)
+
+    # Pass 3: Cropped detail passes (left bubble 2x OCR + face/hair/mark crop when face/person detected)
+    bubble_words: List[str] = []
+    if face_info["bubble_box"]:
+        _, bubble_pil = crop_image_for_field(capped, "bubble_text", bubble_box=face_info["bubble_box"], upscale_2x=True)
+        if bubble_pil is not None:
+            _, bubble_words = ocr_image(bubble_pil, min_conf=55.0)
+    if vision_ok and (has_face or persons):
+        face_crop_uri, _ = crop_image_for_field(capped, "face", face_boxes=face_info["face_boxes"], upscale_2x=True)
+        if face_crop_uri:
+            f_res = await safe_dual_manager.ingest_vision_once(
+                [face_crop_uri],
+                'Inspect this face crop carefully. Return ONLY JSON: {"hair":"...","mark":"scar/stitches/glasses or none visible","expression":"...","action":"hand/pose"}',
+                max_tokens=VISION_CHAT_MAX_TOKENS,
+                timeout_sec=VISION_TIMEOUT_SEC,
+                temperature=0.0,
+            )
+            if f_res.get("ok"):
+                fjson = _parse_json_object(sanitize_vision_text(f_res.get("text", "")))
+                if fjson and persons:
+                    if fjson.get("hair"):
+                        persons[0]["hair"] = fjson["hair"]
+                    if fjson.get("mark"):
+                        persons[0]["mark"] = fjson["mark"]
+                    if fjson.get("action"):
+                        persons[0]["action"] = fjson["action"]
+                    if fjson.get("expression"):
+                        persons[0]["face"] = {"expression": fjson["expression"], "emotion": fjson["expression"]}
+
     if subj_type == "diagram":
-        ocr_texts = fj.get("positioned_labels") or fj.get("labels") or ([] if not combined_ocr else [combined_ocr])
+        ocr_raw_texts = fj.get("positioned_labels") or fj.get("labels") or ([] if not combined_ocr else [combined_ocr])
     else:
-        ocr_texts = ocr_words or ([] if not combined_ocr else [combined_ocr])
-    vl_texts = (vjson or {}).get("texts") or []
-    # Keep VL texts only if OCR also passed text gate, or VL explicitly saw clear sign text while text_present is True
-    final_texts = _dedup_str_list(ocr_texts, vl_texts if (ocr_texts or (vjson or {}).get("text_present") is True) else [])
-    text_present = bool(final_texts)
+        ocr_raw_texts = ocr_words or bubble_words or ([] if not combined_ocr else [combined_ocr])
+    vl_texts = [t for t in ((vjson or {}).get("texts") or []) if sum(1 for c in str(t) if c.isalnum()) > 2]
+    final_str_texts = _dedup_str_list(ocr_raw_texts, vl_texts if (ocr_raw_texts or (vjson or {}).get("text_present") is True) else [])
+    structured_texts = [
+        {"text": t, "position": ("left" if face_info["bubble_box"] else "center"), "confidence": 0.78}
+        for t in final_str_texts
+    ]
+    text_present = bool(structured_texts)
 
-    persons = (vjson or {}).get("persons") if isinstance((vjson or {}).get("persons"), list) else []
-    objects = _dedup_str_list(
+    objects = _normalize_objects(
         (vjson or {}).get("objects") or [],
-        [base_facts.get("shape", "")] if (subj_type == "logo" and base_facts.get("shape") not in ("", "no circle detected")) else [],
+        has_bubble=bool(face_info["bubble_box"]),
+        extra_shape=base_facts.get("shape", "") if subj_type == "logo" else "",
     )
-    colors = _dedup_str_list(
-        [
-            f"background: {base_facts.get('background', 'unknown')}",
-            f"text/foreground contrast: {base_facts.get('text_color', 'unknown')}",
-        ],
-        fj.get("top3_colors") or [],
-        (vjson or {}).get("colors") or [],
-    )
-
-    fallback_summary = (
-        raw_vision_text[:280]
-        if (vision_ok and not vjson)
-        else (chunk_summary[:260] if chunk_summary else f"Image ({capped.width}x{capped.height}px, {img_format}, type={subj_type})")
-    )
-    layout_default = " | ".join(
-        part
-        for part in (
-            f"Left: {', '.join(fj.get('clients') or [])}" if (subj_type == "diagram" and fj.get("clients")) else "",
-            f"Center: {fj.get('server')}" if (subj_type == "diagram" and fj.get("server") not in ("", "NOT MENTIONED", None)) else "",
-            f"Right: {', '.join(fj.get('storage') or [])}" if (subj_type == "diagram" and fj.get("storage")) else "",
-            f"Shape: {base_facts.get('shape', '')}" if (subj_type == "logo" and base_facts.get("shape")) else "",
+    colors = (
+        ["black", "white"]
+        if face_info["is_monochrome"]
+        else _dedup_str_list(
+            [f"background: {base_facts.get('background', 'unknown')}", f"foreground: {base_facts.get('text_color', 'unknown')}"],
+            (vjson or {}).get("colors") or [],
         )
-        if part
-    ) or f"{capped.width}x{capped.height} visual layout"
-
-    universal_json: Dict[str, Any] = {
-        "schema_version": "v2",
-        "file_type": "image",
+    )
+    vl_style = v_ts or ((vjson or {}).get("style") if isinstance((vjson or {}).get("style"), dict) else {})
+    medium_val = vl_style.get("medium") or ("manga" if (subj_type in ("illustration", "character") and face_info["is_monochrome"]) else subj_type)
+    shading_val = vl_style.get("shading") or ("ink hatching" if face_info["is_monochrome"] else "natural")
+    type_style_obj = {
         "subject_type": subj_type,
-        "summary": (vjson or {}).get("summary") or fallback_summary,
+        "medium": medium_val,
+        "is_colored": not bool(face_info["is_monochrome"]),
+        "shading": shading_val,
+        "background": base_facts.get("background", "black/white" if face_info["is_monochrome"] else "unknown"),
+    }
+
+    missing_fields = list(dict.fromkeys((vjson or {}).get("missing_fields") or []))
+    if not text_present and face_info["bubble_box"] and "bubble_text" not in missing_fields:
+        missing_fields.append("bubble_text")
+    if face_info["is_monochrome"] and persons and "jacket_color" not in missing_fields:
+        missing_fields.append("jacket_color")
+    ig_raw = (vjson or {}).get("identity_guess") if isinstance((vjson or {}).get("identity_guess"), dict) else {}
+    identity_guess = {
+        "name": str(ig_raw.get("name") or ""),
+        "series": str(ig_raw.get("series") or ""),
+        "brand": str(ig_raw.get("brand") or ""),
+        "confidence": round(float(ig_raw.get("confidence") or 0.0), 2),
+    }
+    if subj_type in ("illustration", "character") and float(identity_guess["confidence"]) < 0.6 and "character_name" not in missing_fields:
+        missing_fields.append("character_name")
+
+    safe_fallback_summary = (
+        f"{'Black-white ' if face_info['is_monochrome'] else ''}{subj_type} ({capped.width}x{capped.height}px)"
+        + (", ek male/person face visible" if has_face else "")
+        + (", left speech bubble visible" if face_info["bubble_box"] else "")
+    )
+    summary_val = (vjson or {}).get("summary") or (
+        raw_vision_text[:200]
+        if (vision_ok and not vjson)
+        else (chunk_summary[:220] if chunk_summary else safe_fallback_summary)
+    )
+    summary_detail = (vjson or {}).get("summary_detail") or f"{summary_val}. Medium: {medium_val} ({'black-white monochrome' if face_info['is_monochrome'] else 'colored'}). Shading: {shading_val}."
+
+    raw_layout = (vjson or {}).get("layout")
+    if isinstance(raw_layout, dict):
+        layout_obj = {k: str(raw_layout.get(k) or "") for k in ("top", "left", "center", "right", "bottom")}
+    else:
+        layout_obj = {
+            "top": "",
+            "left": "speech bubble" if face_info["bubble_box"] else (", ".join(fj.get("clients") or []) if subj_type == "diagram" else ""),
+            "center": str(raw_layout or ("character face/upper body" if has_face else (fj.get("server") if subj_type == "diagram" else f"{capped.width}x{capped.height}"))),
+            "right": ", ".join(fj.get("storage") or []) if subj_type == "diagram" else "",
+            "bottom": "",
+        }
+
+    overall_conf = round(0.84 if vjson else (0.70 if vision_ok else (0.58 if has_face else 0.52)), 2)
+    pers_conf = 0.85 if (vision_ok and persons) else (0.62 if persons else 0.35)
+    txt_conf = 0.85 if text_present else 0.30
+    conf_map = {
+        "overall": overall_conf,
+        "summary": overall_conf,
+        "persons": pers_conf,
+        "objects": 0.80 if objects else 0.50,
+        "texts": txt_conf,
+        "bubble_text": txt_conf if face_info["bubble_box"] else 0.80,
+        "style": 0.88 if face_info["is_monochrome"] else 0.72,
+        "character_name": identity_guess["confidence"] or (0.75 if "character_name" not in missing_fields else 0.35),
+        "jacket_color": 0.25 if face_info["is_monochrome"] else 0.70,
+    }
+    src_map = {
+        "summary": "vision" if vision_ok else "ocr",
+        "persons": "crop" if (vision_ok and has_face) else ("vision" if vision_ok else "code"),
+        "objects": "vision" if vision_ok else "code",
+        "texts": "ocr",
+        "colors": "code",
+        "style": "code" if face_info["is_monochrome"] else "vision",
+    }
+    miss_map = {k: (k in missing_fields or conf_map.get(k, 1.0) < 0.6) for k in ("summary", "persons", "texts", "bubble_text", "character_name", "jacket_color")}
+    field_meta = {
+        k: {"value": (summary_val if k == "summary" else (persons if k == "persons" else structured_texts)), "confidence": conf_map[k], "source": src_map.get(k, "code"), "missing": miss_map[k]}
+        for k in ("summary", "persons", "texts")
+    }
+
+    meta_obj = {"filename": filename, "image_hash": img_h, "width": orig_w, "height": orig_h, "format": img_format, "version": 1}
+    universal_json: Dict[str, Any] = {
+        "schema_version": "v3",
+        "image_hash": img_h,
+        "version": 1,
+        "file_type": "image",
+        "meta": meta_obj,
+        "subject_type": subj_type,
+        "type_style": type_style_obj,
+        "summary": summary_val,
+        "summary_detail": summary_detail,
         "persons": persons,
         "objects": objects,
-        "colors": colors,
+        "texts": structured_texts,
         "text_present": text_present,
-        "texts": final_texts,
-        "layout": (vjson or {}).get("layout") or layout_default,
+        "colors": colors,
+        "color_breakdown": {"background": type_style_obj["background"], "main_colors": colors, "outfit_color": "unknown (monochrome)" if face_info["is_monochrome"] else "see colors"},
+        "layout": layout_obj,
+        "identity_guess": identity_guess,
+        "missing_fields": missing_fields,
+        "confidence": conf_map,
+        "source": src_map,
+        "missing": miss_map,
+        "overall_confidence": overall_conf,
+        "has_face": has_face,
+        "face_boxes": face_info["face_boxes"],
+        "bubble_box": face_info["bubble_box"],
+        "field_meta": field_meta,
         "vision_model": "Qwen2-VL-2B" if vision_ok else "baseline",
     }
     if chunk_summary:
@@ -217,34 +565,22 @@ async def ingest_image_bytes(
             }
         )
 
-    header_lines = [
-        f"### Image Document: `{filename}`",
-        f"- **Dimensions:** {orig_w:,} x {orig_h:,} px (VL={min(512, max(capped.size))}px) | **Format:** {img_format} ({img_mode}) | **File Size:** {size_kb:,} KB",
-        f"- **Vision Engine:** {'Qwen2-VL-2B' if vision_ok else ('Timeout - Baseline Fallback' if vision_res.get('timed_out') else 'OCR+Color Baseline Fallback')} | **Subject Type:** {subj_type}",
-        "",
-        "[IMAGE FACTS]",
-        "IMAGE ANALYSIS (v2 VL + Strict OCR Gate):",
-        f"subject_type: {subj_type}",
-        f"summary: {universal_json['summary']}",
-        f"text_present: {str(text_present).lower()}",
-        f"texts: {', '.join(final_texts) if final_texts else 'NONE'}",
-        f"colors: {', '.join(colors)}",
-        f"objects: {', '.join(objects) if objects else 'see VL caption'}",
-        f"persons: {json.dumps(persons, ensure_ascii=False) if persons else 'NONE'}",
-        f"layout: {universal_json['layout']}",
-    ]
-    if subj_type == "diagram":
-        header_lines.extend(
-            [
-                f"frameworks: {', '.join(universal_json.get('frameworks') or []) or 'NONE'}",
-                f"arrows: {', '.join(universal_json.get('arrows') or []) or 'NONE'}",
-            ]
-        )
+    # Rule 5 Validation Gate before storing!
+    ok_val, _val_reasons, universal_json = validate_depth_schema(universal_json, has_face=has_face)
+    if not ok_val:
+        if any(r in _val_reasons for r in ("dot_slash_collapse", "prompt_or_html_leak")):
+            universal_json["summary"] = safe_fallback_summary
 
+    header_lines = render_image_facts_header(
+        universal_json,
+        filename=filename,
+        dims=f"{orig_w:,}x{orig_h:,}px (VL={min(512, max(capped.size))}px, {img_format}/{img_mode})",
+        size_kb=size_kb,
+    )
     extracted_text = render_universal_media_doc(universal_json, header_lines)
     return {
         "extracted_text": extracted_text,
-        "summary": f"Image ({orig_w}x{orig_h}px, {img_format}, {subj_type})",
+        "summary": f"Image ({orig_w}x{orig_h}px, {img_format}, {universal_json['subject_type']})",
         "universal_json": universal_json,
         "metadata": {
             "width": orig_w,
@@ -252,14 +588,96 @@ async def ingest_image_bytes(
             "normalized_width": capped.width,
             "normalized_height": capped.height,
             "format": img_format,
-            "subject_type": subj_type,
+            "subject_type": universal_json["subject_type"],
             "vision_model": universal_json["vision_model"],
-            "schema_version": "v2",
+            "schema_version": "v3",
+            "version": universal_json["version"],
+            "confidence": overall_conf,
             "timed_out": bool(vision_res.get("timed_out")),
         },
         "_thumbnail_b64": chat_thumb_uri,
         "error": None,
     }
+
+
+async def re_extract_only(
+    field_name: str,
+    img_source: Any,
+    depth_json: Dict[str, Any],
+    user_prompt: str = "",
+) -> Tuple[Dict[str, Any], str]:
+    """
+    Rule 4 Targeted Update-on-Demand:
+    Crops ONLY the region needed for `field_name`, runs targeted OCR/VL (max_tokens=120, temp=0),
+    merges via add_new_data() with version += 1, and returns (updated_json, rendered_doc).
+    """
+    updated = json.loads(json.dumps(depth_json or {}))
+    fn = (field_name or "summary").lower()
+    ts = updated.get("type_style") if isinstance(updated.get("type_style"), dict) else {}
+
+    # Short-circuit without model if monochrome image and user asks garment/jacket color
+    if fn == "jacket_color" and ts.get("is_colored") is False:
+        updated = add_new_data(updated, "jacket_color", "not visible (black-white monochrome image)", 0.3, "code")
+        rendered = render_universal_media_doc(updated, render_image_facts_header(updated, filename="updated_image"))
+        return updated, rendered
+
+    crop_uri, crop_pil = crop_image_for_field(
+        img_source,
+        fn,
+        face_boxes=updated.get("face_boxes"),
+        bubble_box=updated.get("bubble_box"),
+        upscale_2x=True,
+    )
+
+    if fn in ("bubble_text", "texts") and crop_pil is not None:
+        c_ocr, c_words = ocr_image(crop_pil, min_conf=50.0)
+        if c_ocr:
+            existing_txts = [t.get("text") if isinstance(t, dict) else str(t) for t in (updated.get("texts") or [])]
+            merged_strs = _dedup_str_list(existing_txts, c_words)
+            updated["text_present"] = True
+            updated["texts"] = [{"text": t, "position": "left", "confidence": 0.78} for t in merged_strs]
+            updated = add_new_data(updated, "bubble_text", merged_strs, 0.78, "crop")
+        elif crop_uri:
+            vl_r = await safe_dual_manager.ingest_vision_once(
+                [crop_uri],
+                "Read ONLY clearly legible words inside this speech bubble crop. If too blurry or stylized, reply UNCLEAR.",
+                max_tokens=VISION_CHAT_MAX_TOKENS,
+                timeout_sec=VISION_TIMEOUT_SEC,
+                temperature=0.0,
+            )
+            txt_ans = sanitize_vision_text(vl_r.get("text", "")) if vl_r.get("ok") else ""
+            if txt_ans and "unclear" not in txt_ans.lower() and sum(1 for c in txt_ans if c.isalnum()) > 2:
+                existing_txts = [t.get("text") if isinstance(t, dict) else str(t) for t in (updated.get("texts") or [])]
+                merged_strs = _dedup_str_list(existing_txts, [txt_ans[:80]])
+                updated["text_present"] = True
+                updated["texts"] = [{"text": t, "position": "left", "confidence": 0.68} for t in merged_strs]
+                updated = add_new_data(updated, "bubble_text", merged_strs, 0.68, "crop")
+            else:
+                updated["text_present"] = False
+                updated = add_new_data(updated, "bubble_text", "not visible", 0.35, "crop")
+    elif crop_uri:
+        focused_q = (
+            f"Inspect this cropped image region and answer concisely ONLY for '{fn}': {user_prompt or fn}. "
+            "Do NOT guess unseen details; if not visible say 'not clearly visible'."
+        )
+        vl_r = await safe_dual_manager.ingest_vision_once(
+            [crop_uri],
+            focused_q,
+            max_tokens=VISION_CHAT_MAX_TOKENS,
+            timeout_sec=VISION_TIMEOUT_SEC,
+            temperature=0.0,
+        )
+        ans = sanitize_vision_text(vl_r.get("text", "")) if vl_r.get("ok") else ""
+        if ans and validate_depth_schema({"summary": ans}, has_face=False)[0]:
+            updated["vision_model"] = "Qwen2-VL-2B"
+            is_missing_ans = any(m in ans.lower() for m in ("not clearly visible", "not visible"))
+            updated = add_new_data(updated, fn, ans[:160], 0.35 if is_missing_ans else 0.78, "crop")
+
+    _, _, updated = validate_depth_schema(updated, has_face=bool(updated.get("has_face")))
+    rendered = render_universal_media_doc(
+        updated, render_image_facts_header(updated, filename=(updated.get("meta") or {}).get("filename") or "updated_image")
+    )
+    return updated, rendered
 
 
 async def ingest_audio_bytes(filename: str, file_bytes: bytes) -> Dict[str, Any]:

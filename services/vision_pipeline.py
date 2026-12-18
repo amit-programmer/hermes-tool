@@ -26,10 +26,11 @@ except Exception:
 
 
 _ALLOWED_SINGLE_OCR = {"l", "c", "x", "a", "i", "s", "r"}
+_DIAGRAM_SHORT_TOKENS = {"dj", "js", "db", "ui", "os", "io"}
 
 
-def is_clean_ocr_token(txt: str, conf: float, min_conf: float = 65.0) -> bool:
-    """Strict OCR quality gate: drop low-confidence or illustration/hair-line noise tokens."""
+def is_clean_ocr_token(txt: str, conf: float, min_conf: float = 55.0) -> bool:
+    """Strict OCR quality gate: conf > 50, reject illustration/hair-line & noisy 2-char scribbles like 'vw'."""
     t = (txt or "").strip()
     if not t or conf < min_conf:
         return False
@@ -38,23 +39,24 @@ def is_clean_ocr_token(txt: str, conf: float, min_conf: float = 65.0) -> bool:
         return False
     if len(t) == 1:
         return t.lower() in _ALLOWED_SINGLE_OCR and conf >= 80.0
-    if len(alnum) / float(len(t)) < 0.6:
+    if len(alnum) <= 2 and t.lower() not in _DIAGRAM_SHORT_TOKENS:
         return False
-    # Reject edge/shading noise like 'iii', 'lll', '---'
+    if len(alnum) / float(len(t)) < 0.65:
+        return False
     if len(set(t.lower())) == 1 and len(t) >= 3:
         return False
     return True
 
 
 def image_hash(data: bytes) -> str:
-    """Return 16-char SHA-256 content hash for an uploaded image."""
+    """Return full or 16-char SHA-256 content hash for an uploaded image."""
     return hashlib.sha256(data or b"").hexdigest()[:16]
 
 
-def ocr_image(path_or_bytes: Any, min_conf: float = 65.0) -> Tuple[str, List[str]]:
+def ocr_image(path_or_bytes: Any, min_conf: float = 55.0) -> Tuple[str, List[str]]:
     """
-    OCR-first extraction with EXIF transpose + 2x upscale for small images (<1200px)
-    and strict confidence/noise gate (conf >= 65). Returns ("", []) when no readable text exists.
+    OCR-first extraction with EXIF transpose + 2x upscale (<1200px) + strict >2 readable chars gate.
+    Returns ("", []) whenever OCR fails the gate (so e.g. 'vw' does NOT poison vision prompts).
     """
     if pytesseract is None:
         return "", []
@@ -79,15 +81,20 @@ def ocr_image(path_or_bytes: Any, min_conf: float = 65.0) -> Tuple[str, List[str
                 for i in range(n):
                     txt = (data["text"][i] or "").strip()
                     try:
-                        conf = int(float(data["conf"][i]))
+                        conf = float(data["conf"][i])
                     except Exception:
-                        conf = -1
+                        conf = -1.0
                     if is_clean_ocr_token(txt, conf, min_conf=min_conf) and txt.lower() not in seen:
                         words.append(txt)
                         seen.add(txt.lower())
             except Exception:
                 pass
-        return " ".join(words).strip(), words
+        joined = " ".join(words).strip()
+        readable_chars = sum(1 for c in joined if c.isalnum())
+        # Rule 3: require > 2 readable characters across image (drop isolated 'vw' noise)
+        if readable_chars <= 2 and joined.lower() not in _DIAGRAM_SHORT_TOKENS:
+            return "", []
+        return joined, words
     except Exception:
         return "", []
 
@@ -215,11 +222,18 @@ def check_image_mismatch(
     """
     p = (prompt or "").lower()
     fj = facts_json or {}
-    subj = str(fj.get("subject_type") or fj.get("image_type") or "").lower()
+    ts = fj.get("type_style") if isinstance(fj.get("type_style"), dict) else {}
+    subj = str(fj.get("subject_type") or ts.get("subject_type") or fj.get("image_type") or "").lower()
     persons = fj.get("persons") or []
     arrows = fj.get("arrows") or []
-    labels_txt = " ".join(str(x) for x in (fj.get("labels") or fj.get("texts") or [])).lower()
-    objects_txt = " ".join(str(x) for x in (fj.get("objects") or [])).lower()
+    labels_txt = " ".join(
+        str(x.get("text") if isinstance(x, dict) else x)
+        for x in (fj.get("labels") or fj.get("texts") or [])
+    ).lower()
+    objects_txt = " ".join(
+        str(x.get("name") if isinstance(x, dict) else x)
+        for x in (fj.get("objects") or [])
+    ).lower()
 
     if persons or subj in ("character", "photo", "illustration", "anime", "meme"):
         return None
@@ -284,3 +298,184 @@ def summarize_text_heavy_ocr(ocr_text: str, max_chunks: int = 6) -> str:
             pick = ch[:240]
         summarized_parts.append(f"[Chunk {idx}/{len(chunks)}] {pick}")
     return "\n".join(summarized_parts)
+
+
+def detect_faces_and_style(pil_img: Image.Image) -> Dict[str, Any]:
+    """
+    Layer 1 Fast Facts: Detect faces (Haar Cascade), monochrome/black-white color scheme,
+    and candidate speech-bubble region on left/top without calling any LLM.
+    """
+    import numpy as np
+
+    rgb = pil_img.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    w, h = rgb.size
+    sat = (arr.max(axis=2).astype(np.int16) - arr.min(axis=2).astype(np.int16)).mean()
+    is_monochrome = float(sat) < 14.0
+
+    face_boxes: List[List[int]] = []
+    bubble_box: Optional[List[int]] = None
+    try:
+        import cv2
+
+        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+        for xml_name in ("haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml"):
+            xml_path = os.path.join(getattr(cv2.data, "haarcascades", ""), xml_name)
+            if xml_path and os.path.exists(xml_path):
+                cascade = cv2.CascadeClassifier(xml_path)
+                rects = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=3, minSize=(28, 28))
+                if len(rects) > 0:
+                    face_boxes = [[int(x), int(y), int(bw), int(bh)] for (x, y, bw, bh) in rects]
+                    break
+
+        # Bright enclosed white oval contour on left side (manga speech bubble heuristic)
+        _, white_mask = cv2.threshold(gray, 220, 255, cv2.THRESH_BINARY)
+        cnts, _ = cv2.findContours(white_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if (h * w) * 0.01 <= area <= (h * w) * 0.25:
+                bx, by, bw, bh = cv2.boundingRect(c)
+                if bx < w * 0.45 and bw > 18 and bh > 18:
+                    bubble_box = [int(bx), int(by), int(bw), int(bh)]
+                    break
+    except Exception:
+        pass
+
+    return {
+        "has_face": len(face_boxes) > 0,
+        "face_count": len(face_boxes),
+        "face_boxes": face_boxes,
+        "bubble_box": bubble_box,
+        "is_monochrome": is_monochrome,
+        "color_scheme": "black-white" if is_monochrome else "color",
+    }
+
+
+def _open_pil_from_any(img_or_data_uri: Any) -> Optional[Image.Image]:
+    import base64
+
+    try:
+        if isinstance(img_or_data_uri, Image.Image):
+            return img_or_data_uri.convert("RGB")
+        if isinstance(img_or_data_uri, (bytes, bytearray)):
+            return Image.open(io.BytesIO(img_or_data_uri)).convert("RGB")
+        if isinstance(img_or_data_uri, str):
+            if img_or_data_uri.startswith("data:image/") and "," in img_or_data_uri:
+                b64 = img_or_data_uri.split(",", 1)[1]
+                return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+            if os.path.exists(img_or_data_uri):
+                return Image.open(img_or_data_uri).convert("RGB")
+    except Exception:
+        pass
+    return None
+
+
+def crop_image_for_field(
+    img_or_data_uri: Any,
+    field_name: str,
+    face_boxes: Optional[List[List[int]]] = None,
+    bubble_box: Optional[List[int]] = None,
+    upscale_2x: bool = True,
+) -> Tuple[str, Optional[Image.Image]]:
+    """
+    Layer 3 / Rule 4: Crop ONLY the region relevant to the requested missing/low-conf field
+    (e.g. speech bubble 2x upscale, upper/face crop for hair, lower/torso for jacket/weapon).
+    Returns (jpeg_data_uri, cropped_pil_image).
+    """
+    import base64
+
+    pil = _open_pil_from_any(img_or_data_uri)
+    if pil is None:
+        return "", None
+    w, h = pil.size
+    fn = (field_name or "").lower()
+
+    if fn in ("bubble_text", "texts") and bubble_box:
+        x, y, bw, bh = bubble_box
+        pad_x, pad_y = max(8, int(bw * 0.25)), max(8, int(bh * 0.25))
+        crop = pil.crop((max(0, x - pad_x), max(0, y - pad_y), min(w, x + bw + pad_x), min(h, y + bh + pad_y)))
+    elif fn in ("bubble_text", "texts"):
+        crop = pil.crop((0, 0, max(1, int(w * 0.55)), max(1, int(h * 0.65))))
+    elif fn in ("hair", "face", "mark", "character_name") and face_boxes:
+        x, y, bw, bh = face_boxes[0]
+        crop = pil.crop((max(0, x - bw // 2), max(0, y - bh), min(w, x + bw * 2), min(h, y + bh * 2)))
+    elif fn in ("hair", "face", "mark", "character_name"):
+        crop = pil.crop((int(w * 0.1), 0, int(w * 0.9), max(1, int(h * 0.72))))
+    elif fn in ("clothing", "jacket", "jacket_color", "weapon", "action", "accessories"):
+        crop = pil.crop((0, max(0, int(h * 0.3)), w, h))
+    else:
+        crop = pil
+
+    if upscale_2x and max(crop.size) < 512:
+        crop = crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.BICUBIC)
+    elif max(crop.size) > 512:
+        ratio = 512.0 / float(max(crop.size))
+        crop = crop.resize((max(1, int(crop.width * ratio)), max(1, int(crop.height * ratio))), Image.Resampling.LANCZOS)
+
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=85)
+    uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return uri, crop
+
+
+def sanitize_vision_text(text: str) -> str:
+    """Strip prompt/HTML/codegen leakage markers from raw vision completions."""
+    t = (text or "").strip()
+    for bad in ("A chat between a curious user", "<|im_start|>", "<|im_end|>", "</head>", "<html>", "File: app.py", "**File:**"):
+        if bad in t:
+            t = t.split(bad)[0].strip()
+    # Collapse repeated runs of dots/slashes (e.g., '......' -> '.')
+    t = re.sub(r"[./]{4,}", ".", t)
+    return re.sub(r"\s{2,}", " ", t).strip()
+
+
+def validate_depth_schema(
+    data: Dict[str, Any], has_face: bool = False
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """
+    Rule 5 Validation Gate: reject/repair collapsed or contradictory extractions before saving.
+    Checks:
+      1) >10% '.' or '/' in summary (dot-collapse like '.... Sullivan / Lou ...')
+      2) Prompt/HTML leaks (</head>, A chat between, File: app.py)
+      3) persons == [] while has_face == True
+      4) subject_type == 'logo' while persons/face/character present
+    """
+    cleaned = dict(data or {})
+    reasons: List[str] = []
+    summary = str(cleaned.get("summary") or "")
+    s_len = max(len(summary), 1)
+    punct_ratio = (summary.count(".") + summary.count("/")) / float(s_len)
+    if summary and punct_ratio > 0.10:
+        reasons.append("dot_slash_collapse")
+
+    low_sum = summary.lower()
+    if any(lk in low_sum for lk in ("</head>", "<html", "a chat between", "file: app", "<|im_")):
+        reasons.append("prompt_or_html_leak")
+
+    persons = cleaned.get("persons") if isinstance(cleaned.get("persons"), list) else []
+    eff_has_face = bool(has_face or cleaned.get("has_face"))
+    if eff_has_face and not persons:
+        reasons.append("missing_person_with_face")
+        cleaned["persons"] = [{
+            "id": 1,
+            "position": "center",
+            "face": {"expression": "not clearly visible", "emotion": "neutral"},
+            "hair": {"color": "unknown", "style": "unknown"},
+            "clothing": {"description": "not clearly visible", "color": "unknown"},
+            "mark": "none visible",
+            "action": "unknown",
+            "accessories": "none visible",
+        }]
+
+    ts_obj = cleaned.get("type_style") if isinstance(cleaned.get("type_style"), dict) else {}
+    subj = str(cleaned.get("subject_type") or ts_obj.get("subject_type") or "").lower()
+    char_words_in_sum = any(
+        w in low_sum for w in ("boy", "girl", "man", "woman", "male", "female", "character", "anime", "manga", "person", "face", "hair")
+    )
+    if subj in ("logo", "logo_banner") and (eff_has_face or persons or char_words_in_sum):
+        reasons.append("logo_vs_person_contradiction")
+        cleaned["subject_type"] = "illustration"
+        if isinstance(cleaned.get("type_style"), dict):
+            cleaned["type_style"]["subject_type"] = "illustration"
+
+    return len(reasons) == 0, reasons, cleaned

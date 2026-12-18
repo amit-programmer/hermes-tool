@@ -59,9 +59,11 @@ from services.universal_code_templates import get_template
 
 NONTECH_MAX_TOKENS = 300
 CODING_MAX_TOKENS = 800
-VISION_MAX_TOKENS = 256
+VISION_CHAT_MAX_TOKENS = 120
+VISION_MAX_TOKENS = 220
 VISION_N_CTX = 2048
-VISION_TEMPERATURE = 0.1
+VISION_TEMPERATURE = 0.0
+VISION_REPEAT_PENALTY = 1.18
 VISION_TIMEOUT_SEC = float(os.getenv("VISION_TIMEOUT_SEC", "120"))
 VISION_INGEST_TIMEOUT_SEC = float(os.getenv("VISION_INGEST_TIMEOUT_SEC", "180"))
 VISION_IDLE_TIMEOUT = float(os.getenv("VISION_IDLE_TIMEOUT", "300"))
@@ -96,9 +98,14 @@ VISION_MMPROJ = (
 
 def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
     """
-    Fix 4 & 5: Bring Qwen2-VL-2B back into chat whenever a visual question is asked on an image
-    (position, color, object, character, hair, clothing, weapon, layout, scene) OR when the stored
-    entry is stale ('vision_model': 'baseline' / missing 'schema_version': 'v2').
+    Rule 4 & 6:
+    - If stored v3 Depth JSON ALREADY has >=0.6 confidence and the requested field is NOT in missing_fields,
+      Qwen 1.5B answers fast in 1-2s from stored depth facts (do NOT re-send full base64 every turn).
+    - Trigger VL / Crop update when:
+      1) Entry is stale (baseline or pre-v3 schema)
+      2) Confidence < 0.6
+      3) Asked detail is in missing_fields (e.g., bubble_text, character_name)
+      4) User says previous answer was wrong ('galat', 'wrong', 'dobara')
     """
     doc = doc_text or ""
     is_media = any(
@@ -115,60 +122,48 @@ def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
     if not is_media:
         return False
 
-    # Stale baseline or pre-v2 entry -> must run VL cleanly
     if '"vision_model": "baseline"' in doc or (
-        "[IMAGE FACTS]" in doc and '"schema_version": "v2"' not in doc
+        ("[IMAGE FACTS]" in doc or "[UNIVERSAL MEDIA JSON]" in doc) and '"schema_version": "v3"' not in doc
     ):
         return True
 
     p = (user_prompt or "").lower()
-    visual_chat_triggers = (
-        "is image me",
-        "isme kya",
-        "image me kya",
-        "photo me kya",
-        "kya dikh",
-        "kya hai",
-        "color",
-        "colour",
-        "rang",
-        "position",
-        "left",
-        "right",
-        "center",
-        "top",
-        "bottom",
-        "kahan hai",
-        "character",
-        "person",
-        "hair",
-        "hairstyle",
-        "face",
-        "eye",
-        "mark",
-        "cloth",
-        "kapde",
-        "shirt",
-        "outfit",
-        "weapon",
-        "sword",
-        "accessories",
-        "background",
-        "kaisa lag",
-        "kaise lag",
-        "kaisi lag",
-        "dekh",
-        "describe",
-        "object",
-        "pose",
-        "aesthetic",
-        "mood",
-        "feeling",
-        "scene",
-        "design review",
-        "behtar kaise",
+    if any(k in p for k in ("galat", "wrong", "dobara dekh", "dobara check", "recheck")):
+        return True
+
+    # Check depth JSON confidence & missing_fields if present
+    import json as _json
+    import re as _re
+
+    m = _re.search(r"\[UNIVERSAL MEDIA JSON\]\s*(.*?)\s*\[/UNIVERSAL MEDIA JSON\]", doc, _re.DOTALL)
+    if m:
+        try:
+            dj = _json.loads(m.group(1).strip())
+            conf_raw = dj.get("confidence", 1.0)
+            ov_conf = float(dj.get("overall_confidence") or conf_raw.get("overall", 1.0)) if isinstance(conf_raw, dict) else float(conf_raw)
+            if ov_conf < 0.6:
+                return True
+            ts = dj.get("type_style") if isinstance(dj.get("type_style"), dict) else {}
+            if ts.get("is_colored") is False and any(k in p for k in ("jacket", "shirt", "coat", "kapde")) and any(c in p for c in ("color", "colour", "rang")):
+                if not any(w in p for w in ("weapon", "sword", "gun", "hand", "action", "bubble")):
+                    return False
+            missing = {str(x).lower() for x in (dj.get("missing_fields") or [])}
+            if "bubble_text" in missing and any(k in p for k in ("bubble", "likha", "speech", "text")):
+                return True
+            if "character_name" in missing and any(k in p for k in ("character name", "character ka naam", "naam", "name", "series", "anime name", "kaun hai", "who is")):
+                return True
+            if "clothing" in missing and any(k in p for k in ("jacket", "cloth", "kapde", "shirt", "outfit", "coat")):
+                return True
+            if "weapon" in missing and any(k in p for k in ("weapon", "sword", "gun", "hathiyar")):
+                return True
+            return False
+        except Exception:
+            pass
+
+    return any(
+        k in p
+        for k in ("kaisa lag raha", "kaise lag raha", "aesthetic", "design review", "behtar kaise", "image me background", "left hai ya right")
     )
-    return any(k in p for k in visual_chat_triggers)
 
 
 def _parse_history_lines(
@@ -908,20 +903,36 @@ class DualModelManagerSafe:
                     async with self.gen_lock:
                         self._active_ops += 1
                         try:
+                            import inspect
+                            from services.vision_pipeline import sanitize_vision_text
+
                             llm = await asyncio.to_thread(self._load_sync, "vision", False)
                             content_blocks = [
                                 {"type": "image_url", "image_url": {"url": u}} for u in urls
                             ]
                             content_blocks.append({"type": "text", "text": ingest_prompt})
-                            res = await asyncio.to_thread(
-                                llm.create_chat_completion,
-                                messages=[{"role": "user", "content": content_blocks}],
-                                max_tokens=min(int(max_tokens or VISION_MAX_TOKENS), VISION_MAX_TOKENS),
-                                temperature=VISION_TEMPERATURE if temperature is None else float(temperature),
-                            )
+                            call_kw = {
+                                "messages": [{"role": "user", "content": content_blocks}],
+                                "max_tokens": min(int(max_tokens or VISION_MAX_TOKENS), VISION_MAX_TOKENS),
+                                "temperature": VISION_TEMPERATURE if temperature is None else float(temperature),
+                            }
+                            try:
+                                sig = inspect.signature(llm.create_chat_completion)
+                                if "repeat_penalty" in sig.parameters or any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                                ):
+                                    call_kw["repeat_penalty"] = VISION_REPEAT_PENALTY
+                                if "stop" in sig.parameters or any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                                ):
+                                    call_kw["stop"] = ["<|im_end|>", "<|endoftext|>", "A chat between"]
+                            except Exception:
+                                pass
+                            res = await asyncio.to_thread(llm.create_chat_completion, **call_kw)
                             self._last_vision_used_at = time.time()
                             self._schedule_vision_unload()
-                            return (res["choices"][0]["message"].get("content") or "").strip()
+                            raw_txt = (res["choices"][0]["message"].get("content") or "").strip()
+                            return sanitize_vision_text(raw_txt)
                         finally:
                             self._active_ops = max(0, self._active_ops - 1)
 
@@ -972,18 +983,18 @@ class DualModelManagerSafe:
         prompt: str,
         image_data_url: str = "",
         doc_facts: str = "",
-        max_tokens: int = VISION_MAX_TOKENS,
+        max_tokens: int = VISION_CHAT_MAX_TOKENS,
     ) -> str:
         """
-        Lazy Qwen2-VL-2B multimodal completion (n_ctx=4096, n_threads=2, n_gpu_layers=0, 90s timeout).
+        Qwen2-VL-2B multimodal completion (n_ctx=2048, max_tokens=120, temp=0, repeat_penalty=1.18, AutoContinue OFF).
         Falls back cleanly to Qwen 1.5B + extracted facts if vision unavailable or timed out.
         """
         if not image_data_url:
-            return await self.generate_nontech_v2(prompt, doc_text=doc_facts)
+            return await self.generate_nontech_v2(prompt, doc_text=doc_facts, allow_continue=False)
         res = await self.ingest_vision_once(
             [image_data_url],
-            f"Answer concisely in clear Hinglish/English based on the image.\nQuestion: {prompt}",
-            max_tokens=min(int(max_tokens or VISION_MAX_TOKENS), VISION_MAX_TOKENS),
+            f"Answer concisely in clear Hinglish/English based ONLY on the image crop/view. Do NOT repeat symbols or HTML.\nQuestion: {prompt}",
+            max_tokens=min(int(max_tokens or VISION_CHAT_MAX_TOKENS), VISION_CHAT_MAX_TOKENS),
             timeout_sec=VISION_TIMEOUT_SEC,
             temperature=VISION_TEMPERATURE,
         )
@@ -1029,7 +1040,9 @@ __all__ = [
     "VISION_MMPROJ",
     "VISION_N_CTX",
     "VISION_MAX_TOKENS",
+    "VISION_CHAT_MAX_TOKENS",
     "VISION_TEMPERATURE",
+    "VISION_REPEAT_PENALTY",
     "VISION_TIMEOUT_SEC",
     "VISION_INGEST_TIMEOUT_SEC",
     "VISION_IDLE_TIMEOUT",

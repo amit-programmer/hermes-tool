@@ -917,15 +917,15 @@ def test_image_video_and_lazy_moondream_vision():
         img_left.save(buf, format="PNG")
         ing_res = asyncio.run(ingest_image_bytes("dsa.png", buf.getvalue(), size_kb=5.0))
         ujson = ing_res["universal_json"]
-        assert ujson["file_type"] == "image" and ujson["schema_version"] == "v2"
-        for req_k in ("schema_version", "file_type", "subject_type", "summary", "persons", "objects", "colors", "text_present", "texts", "layout", "vision_model"):
+        assert ujson["file_type"] == "image" and ujson["schema_version"] == "v3"
+        for req_k in ("schema_version", "meta", "type_style", "file_type", "subject_type", "summary", "persons", "objects", "colors", "text_present", "texts", "layout", "identity_guess", "missing_fields", "confidence", "source", "missing", "vision_model"):
             assert req_k in ujson
         assert "specific_db" not in ujson and "specific_cloud" not in ujson
         assert "[UNIVERSAL MEDIA JSON]" in ing_res["extracted_text"]
         assert extract_facts_json_from_doc(ing_res["extracted_text"])["file_type"] == "image"
-        # Fix 4: Visual questions in chat trigger VL even when Universal JSON exists
+        # Fix 4 & Rule 4: Baseline fallback entry triggers VL re-check; explicit correction always triggers VL
         assert needs_vision_model("ye image dekh kar kaisa lag raha hai?", ing_res["extracted_text"]) is True
-        assert needs_vision_model("is image me color aur position kya hai?", ing_res["extracted_text"]) is True
+        assert needs_vision_model("ye answer galat hai dobara check karo", ing_res["extracted_text"]) is True
 
         aud_ing = asyncio.run(ingest_audio_bytes("clip.wav", b"RIFF0000WAVEfmt "))
         assert aud_ing["universal_json"]["file_type"] == "audio"
@@ -1087,7 +1087,7 @@ def test_universal_vision_pipeline_and_fixes():
     )
 
     assert len(image_hash(b"test-bytes")) == 16
-    assert VISION_IDLE_TIMEOUT == 300.0 and VISION_MAX_TOKENS == 256 and VISION_TEMPERATURE == 0.1
+    assert VISION_IDLE_TIMEOUT == 300.0 and VISION_MAX_TOKENS == 220 and VISION_TEMPERATURE == 0.0
 
     # Classify types cleanly
     assert classify_image_type("Character hairstyle aur kapde batao", "boy blue") == "character"
@@ -1175,21 +1175,23 @@ def test_6_universal_image_fixes_v2():
     try:
         ing = asyncio.run(ui_mod.ingest_image_bytes("anime.jpg", anime_bytes, size_kb=12.0))
         uj = ing["universal_json"]
-        assert uj["schema_version"] == "v2"
+        assert uj["schema_version"] == "v3"
         assert uj["vision_model"] == "Qwen2-VL-2B"
         assert uj["subject_type"] == "character"
         assert uj["text_present"] is False and uj["texts"] == []
-        assert len(uj["persons"]) == 1 and "silver" in uj["persons"][0]["hair"]
-        assert "katana sword" in uj["objects"]
+        assert len(uj["persons"]) == 1 and "silver" in str(uj["persons"][0]["hair"])
+        assert any("katana sword" in (o.get("name", "") if isinstance(o, dict) else str(o)) for o in uj["objects"])
         for bad_diag in ("server", "frameworks", "storage", "specific_db", "specific_cloud"):
             assert bad_diag not in uj
 
-        # Fix 4: Mismatch guard allows character questions on anime/character & VL chat triggers cleanly
+        # Fix 4 & Rule 4: Mismatch guard allows character questions; VL reload skips already-extracted clothing & triggers for missing character_name
         assert check_image_mismatch("Character appearance aur hairstyle batao", ing["extracted_text"], uj) is None
-        assert needs_vision_model("is image me character kya pehna hai?", ing["extracted_text"]) is True
+        assert needs_vision_model("is image me character kya pehna hai?", ing["extracted_text"]) is False
+        assert needs_vision_model("is character ka naam aur series kya hai?", ing["extracted_text"]) is True
 
-        # Fix 5: Cache versioning invalidates old baseline or pre-v2 entries
+        # Fix 5: Cache versioning invalidates old baseline or pre-v3 entries
         assert is_stale_media_cache('{"vision_model": "baseline"}', "image") is True
+        assert is_stale_media_cache('{"schema_version": "v2", "vision_model": "Qwen2-VL-2B"}', "image") is True
         assert is_stale_media_cache("[IMAGE FACTS]\ntext: DSA", "image") is True
         assert is_stale_media_cache(ing["extracted_text"], "image") is False
     finally:
@@ -1207,6 +1209,128 @@ def test_6_universal_image_fixes_v2():
     # Generic JSON hides diagram fields when non-diagram
     gen_json_str = format_image_json_response({"subject_type": "character", "summary": "anime", "server": "NOT MENTIONED"}, "")
     assert '"server"' not in gen_json_str
+
+
+def test_depth_v3_dudo_manga_6_prompts():
+    """Verify 3-pass Depth v3, 10 sections, OCR 'vw' drop, monochrome gate, Rule 5 validator, Rule 4 incremental update, and zero File:app.py leak."""
+    import asyncio
+    import io as _io
+    import json
+    from PIL import Image, ImageDraw
+    import services.universal_ingest as ui_mod
+    from services.dual_model_manager_safe import (
+        VISION_CHAT_MAX_TOKENS,
+        VISION_REPEAT_PENALTY,
+        VISION_TEMPERATURE,
+        needs_vision_model,
+    )
+    from services.image_qa_guard import (
+        check_missing_fact_question,
+        classify_question_type,
+        detect_triggered_update_field,
+        extract_requested_json_keys,
+        format_image_json_response,
+        format_strict_json_answer,
+    )
+    from services.vision_pipeline import is_clean_ocr_token, sanitize_vision_text, validate_depth_schema
+
+    # 1. Decoding defaults & strict >2 char OCR gate ('vw' rejected)
+    assert VISION_CHAT_MAX_TOKENS == 120
+    assert VISION_TEMPERATURE == 0.0
+    assert VISION_REPEAT_PENALTY >= 1.15
+    assert is_clean_ocr_token("vw", 88.0) is False
+    assert is_clean_ocr_token("mu", 95.0) is False
+    assert is_clean_ocr_token("DSA", 80.0) is True
+
+    # 2. Rule 5 Validation Gate catches dot collapse, HTML/prompt leaks, missing person, logo contradiction
+    ok_dot, r_dot, _ = validate_depth_schema({"summary": ".... Sullivan / Lou .... / ...."}, has_face=False)
+    assert ok_dot is False and "dot_slash_collapse" in r_dot
+    ok_html, r_html, _ = validate_depth_schema({"summary": "Nice panel </head> File: app.py"}, has_face=False)
+    assert ok_html is False and "prompt_or_html_leak" in r_html
+    ok_contra, r_contra, repaired = validate_depth_schema({"subject_type": "logo", "summary": "male character", "persons": []}, has_face=True)
+    assert ok_contra is False and "missing_person_with_face" in r_contra and "logo_vs_person_contradiction" in r_contra
+    assert repaired["subject_type"] == "illustration" and len(repaired["persons"]) == 1
+
+    # 3. 3-Pass Depth ingest on monochrome 236x236 panel with left white speech bubble
+    panel = Image.new("RGB", (236, 236), (22, 22, 22))
+    dr = ImageDraw.Draw(panel)
+    dr.ellipse((8, 120, 62, 195), fill=(248, 248, 248))  # left bubble
+    buf = _io.BytesIO()
+    panel.save(buf, format="JPEG")
+    panel_bytes = buf.getvalue()
+
+    calls = []
+    orig_iv = ui_mod.safe_dual_manager.ingest_vision_once
+    async def _mock_vl_3pass(urls, prompt, max_tokens=220, timeout_sec=180.0, temperature=0.0):
+        calls.append(prompt)
+        if "face crop" in prompt.lower():
+            return {"ok": True, "timed_out": False, "text": json.dumps({"hair": "black topknot bun", "mark": "left forehead stitches", "expression": "serious", "action": "hand covering mouth"}), "error": ""}
+        if "speech bubble crop" in prompt.lower():
+            return {"ok": True, "timed_out": False, "text": "UNCLEAR", "error": ""}
+        return {
+            "ok": True,
+            "timed_out": False,
+            "text": json.dumps({
+                "type_style": {"subject_type": "illustration", "medium": "manga", "shading": "ink hatching"},
+                "summary": "Black-white manga close-up of a male character with hand over mouth",
+                "summary_detail": "Monochrome manga close-up panel. Male character with dark topknot and oval speech bubble on left.",
+                "persons": [{"id": 1, "position": "center", "hair": "black topknot", "clothing": "not clearly visible", "action": "hand near mouth", "accessories": "no weapon"}],
+                "objects": [{"name": "speech bubble", "position": "left", "count": 1}],
+                "colors": ["black", "white"],
+                "text_present": False,
+                "texts": [],
+                "identity_guess": {"name": "Suguru Geto", "series": "Jujutsu Kaisen", "confidence": 0.72},
+                "missing_fields": ["bubble_text", "jacket_color"],
+            }),
+            "error": "",
+        }
+
+    ui_mod.safe_dual_manager.ingest_vision_once = _mock_vl_3pass
+    try:
+        res = asyncio.run(ui_mod.ingest_image_bytes("dudo.jpg", panel_bytes, size_kb=8.0))
+        uj = res["universal_json"]
+        assert uj["schema_version"] == "v3" and uj["version"] == 1
+        assert uj["type_style"]["subject_type"] == "illustration"
+        assert uj["type_style"]["is_colored"] is False
+        assert uj["colors"] == ["black", "white"]
+        assert uj["text_present"] is False and uj["texts"] == []
+        assert "bubble_text" in uj["missing_fields"] and "jacket_color" in uj["missing_fields"]
+        assert uj["identity_guess"]["series"] == "Jujutsu Kaisen"
+        assert isinstance(uj["confidence"], dict) and isinstance(uj["source"], dict) and isinstance(uj["missing"], dict)
+
+        # Monochrome short-circuit: jacket color alone answers deterministically without running VL/re-extract
+        mono_ans = check_missing_fact_question("Is character ke jacket ka color kya hai?", uj, res["extracted_text"])
+        assert mono_ans and "is_colored: false" in mono_ans
+        assert detect_triggered_update_field("Is character ke jacket ka color kya hai?", uj) is None
+        # Compound question (jacket color + weapon) passes to model instead of short-circuiting weapon
+        assert check_missing_fact_question("Is character ka jacket color aur weapon batao?", uj, res["extracted_text"]) is None
+
+        # Question type cache scoping & Rule 4 targeted update (needs_update / add_new_data / re_extract_only)
+        assert classify_question_type("Speech bubble me kya likha hai?") == "bubble_text"
+        assert ui_mod.needs_update(uj, "bubble_text") is True
+        assert ui_mod.needs_update(uj, "style") is False
+        assert detect_triggered_update_field("Speech bubble me kya likha hai?", uj) == "bubble_text"
+
+        upd_j, upd_doc = asyncio.run(ui_mod.re_extract_only("bubble_text", res["_thumbnail_b64"], uj, "Speech bubble me kya likha hai?"))
+        assert upd_j["version"] == 2 and upd_j["meta"]["version"] == 2
+        assert upd_j["source"]["bubble_text"] == "crop"
+        assert "bubble_text" in upd_j["missing_fields"]
+
+        # Direct add_new_data check when field resolves with >=0.6 confidence
+        patched = ui_mod.add_new_data(upd_j, "bubble_text", ["Hello"], 0.85, "crop")
+        assert patched["version"] == 3 and "bubble_text" not in patched["missing_fields"]
+
+        # Prompt 6 JSON keys: extract all 6 keys, enforce no NOT MENTIONED, strip internal boxes
+        keys6 = extract_requested_json_keys("6 keys me JSON do: character, series, medium, action, mark, clothing")
+        assert keys6 == ["character", "series", "medium", "action", "mark", "clothing"]
+        strict6 = format_strict_json_answer({"character": "Suguru Geto", "series": "Jujutsu Kaisen", "medium": "manga", "action": "hand covering mouth", "mark": "stitches"}, keys6)
+        assert '"clothing": "not clearly visible"' in strict6
+        assert "NOT MENTIONED" not in strict6 and "File: app.py" not in strict6
+        clean_full_json = format_image_json_response(uj, "")
+        assert '"face_boxes"' not in clean_full_json and '"type_style"' in clean_full_json
+        assert sanitize_vision_text("Good response </head> junk") == "Good response"
+    finally:
+        ui_mod.safe_dual_manager.ingest_vision_once = orig_iv
 
 
 if __name__ == '__main__':
@@ -1237,4 +1361,5 @@ if __name__ == '__main__':
     test_4layer_image_diagram_and_hallucination_guard()
     test_universal_vision_pipeline_and_fixes()
     test_6_universal_image_fixes_v2()
+    test_depth_v3_dudo_manga_6_prompts()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

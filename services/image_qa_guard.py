@@ -56,6 +56,10 @@ _SAFE_PROSE_WORDS = {
     "items", "above", "below", "please", "sorry", "cannot", "unable", "sure",
     "answer", "question", "given", "provided", "visible", "visual", "seen",
     "ocr", "ui", "ux", "ai", "url", "db", "api", "png", "jpg", "jpeg", "webp",
+    "manga", "anime", "illustration", "hatching", "ink", "monochrome", "sketch",
+    "grayscale", "panel", "closeup", "topknot", "bun", "jacket", "coat", "weapon",
+    "sword", "bubble", "speech", "action", "pose", "style", "medium", "shading",
+    "unclear", "blurry", "clearly", "visibly", "covering", "mouth", "hand",
 }
 
 
@@ -76,38 +80,141 @@ def extract_facts_json_from_doc(doc_text: str) -> Optional[Dict[str, Any]]:
 
 
 def is_stale_media_cache(ext_txt: str, doc_type: str = "") -> bool:
-    """Fix 5: Invalidate cached/Neon image entries built with baseline or pre-v2 schema so they auto re-ingest."""
+    """Fix 5 & Rule 4: Invalidate cached/Neon image entries built with baseline or pre-v3 schema so they auto re-ingest."""
     txt = ext_txt or ""
     dt = (doc_type or "").lower()
     if dt == "image" or "[IMAGE FACTS]" in txt or "Image Document:" in txt[:250]:
         if '"vision_model": "baseline"' in txt:
             return True
-        if '"schema_version": "v2"' not in txt:
+        if '"schema_version": "v3"' not in txt:
             return True
     return False
 
 
+def classify_question_type(prompt: str) -> str:
+    """Classify image question type for f'{image_hash}:{question_type}' cache scoping."""
+    p = (prompt or "").lower()
+    if "json" in p:
+        return "json_schema"
+    if any(k in p for k in ("bubble", "likha", "speech", "text", "read")):
+        return "bubble_text"
+    if any(k in p for k in ("character", "series", "naam", "name", "kaun hai")):
+        return "character"
+    if any(k in p for k in ("hair", "mark", "action", "pose", "hand", "mouth")):
+        return "hair_action"
+    if any(k in p for k in ("medium", "color", "colour", "shading", "style", "manga")):
+        return "style_medium"
+    if any(k in p for k in ("jacket", "cloth", "kapde", "shirt", "coat", "weapon", "sword")):
+        return "clothing_weapon"
+    if is_image_code_build_request(p):
+        return "code_build"
+    return "general"
+
+
+def detect_triggered_update_field(
+    prompt: str, depth_json: Optional[Dict[str, Any]]
+) -> Optional[str]:
+    """
+    Rule 4 Update Trigger: Return the single field name to re-extract ONLY when:
+    - requested field is in missing_fields
+    - depth confidence < 0.6 or field_meta[field].missing / confidence < 0.6
+    - user explicitly says answer was wrong ('galat', 'wrong', 'dobara check')
+    """
+    if not isinstance(depth_json, dict):
+        return None
+    p = (prompt or "").lower()
+    field_map = (
+        ("bubble_text", ("bubble", "likha", "speech text", "text kya")),
+        ("hair", ("hair", "hairstyle", "baal")),
+        ("mark", ("mark", "scar", "stitches", "nishan", "forehead", "til")),
+        ("jacket_color", ("jacket color", "jacket ka color", "shirt color", "coat color", "kapde ka color")),
+        ("clothing", ("jacket", "cloth", "kapde", "shirt", "coat", "outfit", "pehna")),
+        ("weapon", ("weapon", "sword", "gun", "hathiyar")),
+        ("action", ("action", "pose", "kya kar raha", "hand")),
+        ("style", ("medium", "shading", "style")),
+        ("character_name", ("character name", "character ka naam", "series", "kaun hai", "who is", "naam", "name")),
+    )
+    detected_field: Optional[str] = None
+    for fname, kws in field_map:
+        if any(k in p for k in kws):
+            detected_field = fname
+            break
+
+    ts = depth_json.get("type_style") if isinstance(depth_json.get("type_style"), dict) else {}
+    if detected_field == "jacket_color" and ts.get("is_colored") is False:
+        return None
+
+    missing_set = {str(x).lower() for x in (depth_json.get("missing_fields") or [])}
+    conf_raw = depth_json.get("confidence")
+    if isinstance(conf_raw, dict):
+        field_conf = conf_raw.get(detected_field or "")
+        overall_conf = float(depth_json.get("overall_confidence") or conf_raw.get("overall") or 0.75)
+    else:
+        field_conf = None
+        overall_conf = float(conf_raw or 0.0)
+    fmeta = (depth_json.get("field_meta") or {}).get(detected_field or "") or {}
+    miss_map = depth_json.get("missing") if isinstance(depth_json.get("missing"), dict) else {}
+    explicit_wrong = any(k in p for k in ("galat", "wrong", "dobara check", "recheck"))
+
+    if detected_field and (
+        detected_field in missing_set
+        or miss_map.get(detected_field) is True
+        or (field_conf is not None and float(field_conf) < 0.6)
+        or overall_conf < 0.6
+        or fmeta.get("missing") is True
+        or (isinstance(fmeta, dict) and fmeta and float(fmeta.get("confidence", 1.0)) < 0.6)
+        or explicit_wrong
+    ):
+        return detected_field
+    if overall_conf < 0.6 or explicit_wrong:
+        return "summary"
+    return None
+
+
 def extract_requested_json_keys(prompt: str) -> List[str]:
     """
-    Fix 6: Detect explicit JSON keys requested by the user (e.g. 'keys: character, clothing, weapon'
-    or inline JSON schema '{"character": ..., "colors": ...}'). Returns [] if generic JSON requested.
+    Fix 6: Detect explicit JSON keys requested by the user across inline JSON,
+    'keys: a, b, c, d, e, f', backticks, or numbered/bulleted lists. Returns [] if generic JSON requested.
     """
     raw = prompt or ""
     # 1. Inline JSON object example in prompt
-    m_obj = re.search(r"\{([^{}]{3,300})\}", raw)
+    m_obj = re.search(r"\{([^{}]{3,400})\}", raw)
     if m_obj:
         keys = re.findall(r'"([a-zA-Z0-9_]+)"\s*:', m_obj.group(1))
         if keys:
             return list(dict.fromkeys(keys))
 
-    # 2. Explicit 'keys: a, b, c' or 'fields: a, b, c'
-    m_list = re.search(r"(?:keys|fields)\s*[:=\-]\s*([^\n.?!]{2,180})", raw, re.IGNORECASE)
+    # 2. Explicit 'keys: a, b, c...' or 'fields (...)' or '6 keys me: ...'
+    m_list = re.search(
+        r"(?:\d+\s+)?(?:keys|fields)(?:[^:\n.?!\(\[]{0,35})\s*[:=\-\(\[]\s*([^\n.?!\)\]]{2,260})",
+        raw,
+        re.IGNORECASE,
+    )
     if m_list:
-        part = re.sub(r"\b(?:only|sirf|and|aur|in|me|json|chahiye)\b", ",", m_list.group(1), flags=re.IGNORECASE)
-        tokens = [t.strip(" \"'`()[]{}") for t in re.split(r"[,;/|]+", part)]
+        part = re.sub(r"\b(?:only|sirf|and|aur|in|me|json|chahiye|format)\b", ",", m_list.group(1), flags=re.IGNORECASE)
+        tokens = [t.strip(" \"'`()[]{}") for t in re.split(r"[,;/|\n]+", part)]
         keys = [re.sub(r"\s+", "_", t.lower()) for t in tokens if re.match(r"^[a-zA-Z][a-zA-Z0-9_\s]{0,30}$", t)]
         if keys:
             return list(dict.fromkeys(keys))
+
+    # 3. Backticked key list when user asks for JSON with keys
+    if "json" in raw.lower() and "key" in raw.lower():
+        bt_keys = [
+            re.sub(r"\s+", "_", k.strip().lower())
+            for k in re.findall(r"`([a-zA-Z][a-zA-Z0-9_\s]{0,30})`", raw)
+        ]
+        if len(bt_keys) >= 2:
+            return list(dict.fromkeys(bt_keys))
+
+    # 4. Numbered items like '1. character 2. series ...'
+    if "json" in raw.lower():
+        num_keys = [
+            re.sub(r"\s+", "_", k.strip().lower())
+            for k in re.findall(r"(?:^|\s)\d+\.\s*([a-zA-Z][a-zA-Z0-9_]{1,30})\b", raw)
+        ]
+        if len(num_keys) >= 2:
+            return list(dict.fromkeys(num_keys))
+
     return []
 
 
@@ -149,7 +256,7 @@ def format_strict_json_answer(
         elif fallback_json and k in fallback_json:
             out[k] = fallback_json[k]
         else:
-            out[k] = "NOT MENTIONED"
+            out[k] = "not clearly visible"
     return "```json\n" + json.dumps(out, ensure_ascii=False, indent=2) + "\n```"
 
 
@@ -213,12 +320,13 @@ def is_image_code_build_request(prompt: str) -> bool:
 
 
 def format_image_json_response(facts_json: Optional[Dict[str, Any]], doc_text: str) -> str:
-    """Type 6 deterministic answer: return ONLY clean generic v2 JSON from extracted media facts."""
+    """Type 6 deterministic answer: return ONLY clean generic v3 JSON (hide internal coords & non-diagram fields)."""
     if facts_json:
         cleaned = dict(facts_json)
-        # Keep diagram-only keys strictly limited to subject_type == 'diagram'
+        for internal_k in ("face_boxes", "bubble_box", "field_meta"):
+            cleaned.pop(internal_k, None)
         if str(cleaned.get("subject_type") or cleaned.get("image_type") or "").lower() != "diagram":
-            for diag_k in ("clients", "server", "frameworks", "storage", "arrows", "specific_db", "specific_cloud", "box_count"):
+            for diag_k in ("clients", "server", "frameworks", "storage", "arrows", "specific_db", "specific_cloud", "box_count", "labels", "positioned_labels"):
                 cleaned.pop(diag_k, None)
         return "```json\n" + json.dumps(cleaned, ensure_ascii=False, indent=2) + "\n```"
     fallback = {"raw_facts": (doc_text or "")[:1200]}
@@ -253,6 +361,13 @@ def check_missing_fact_question(
         if font_name == "NOT MENTIONED":
             weight = fj.get("font", "unknown")
             return f"Image me exact font family ka naam mention nahi hai (visual weight: {weight})."
+
+    ts = fj.get("type_style") if isinstance(fj.get("type_style"), dict) else {}
+    is_mono = ts.get("is_colored") is False or (isinstance(fj.get("style"), dict) and fj["style"].get("color_scheme") == "black-white")
+    asks_garment_color = any(k in p for k in ("jacket", "shirt", "coat", "kapde", "outfit", "dress")) and any(c in p for c in ("color", "colour", "rang"))
+    asks_other_details = any(k in p for k in ("weapon", "sword", "gun", "hand", "action", "bubble", "hair", "mark", "series", "kaun hai"))
+    if is_mono and asks_garment_color and not asks_other_details:
+        return "Ye black-and-white (monochrome) image hai (is_colored: false), isliye jacket/kapdo ka asli color image se pata nahi chal sakta."
 
     return None
 
