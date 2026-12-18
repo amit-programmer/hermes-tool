@@ -28,6 +28,15 @@ from services.image_analyzer import (
     analyze_image_pil_and_bgr,
     make_media_thumbnail_b64,
 )
+from services.universal_image_v4 import (
+    build_vision_prompt,
+    compress_facts,
+    guess_type_hint,
+    parse_json_safe,
+    pixel_stats,
+    second_pass_prompt,
+    validate_and_fix,
+)
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.vision_pipeline import (
     classify_image_type,
@@ -168,10 +177,13 @@ def _dedup_str_list(*lists: List[Any], limit: int = 25) -> List[str]:
 def render_universal_media_doc(
     universal_json: Dict[str, Any], header_lines: Optional[List[str]] = None
 ) -> str:
-    """Format canonical [UNIVERSAL MEDIA JSON] block alongside human-readable lines."""
+    """Format compact [UNIVERSAL MEDIA JSON] block (~350-450 tokens) to avoid context overflow."""
     lines = list(header_lines or [])
+    compact_payload = dict(universal_json or {})
+    for bulky in ("face_boxes", "bubble_box", "field_meta", "compressed_facts", "color_breakdown", "summary_detail"):
+        compact_payload.pop(bulky, None)
     lines.append("[UNIVERSAL MEDIA JSON]")
-    lines.append(json.dumps(universal_json, ensure_ascii=False, indent=2))
+    lines.append(json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":")))
     lines.append("[/UNIVERSAL MEDIA JSON]")
     return "\n".join(lines)
 
@@ -309,9 +321,12 @@ async def ingest_image_bytes(
     img_format = pil_orig.format or "IMAGE"
     img_mode = pil_orig.mode
 
-    # Pass 1: Code-only fast facts (hash, size, colors %, is_colored, face_boxes, OCR > 2 chars)
-    capped = _cap_image_size(pil_orig, 1024)
+    # Pass 1: Code-only pixel truth (color, size, background) + Haar faces + strict >2 char OCR gate
+    stats = pixel_stats(pil_orig)
+    capped = _cap_image_size(pil_orig, stats.get("send_width", 1024))
     face_info = detect_faces_and_style(capped)
+    is_colored = stats["is_colored"] if stats.get("is_colored") is not None else (not bool(face_info["is_monochrome"]))
+    is_monochrome = not is_colored
     has_face = bool(face_info["has_face"])
 
     ocr_str, ocr_words = ocr_image(pil_orig, min_conf=55.0)
@@ -326,10 +341,9 @@ async def ingest_image_bytes(
     vl_thumb_uri = make_media_thumbnail_b64(capped, max_dim=512)
     chat_thumb_uri = make_media_thumbnail_b64(capped, max_dim=512)
 
-    # Pass 2: Small global vision call (NO noisy 'vw' hint)
-    vl_prompt = UNIVERSAL_VISION_PROMPT
-    if len(combined_ocr) >= 6:
-        vl_prompt += f"\nVerified OCR Text (ground truth): {(chunk_summary or combined_ocr)[:800]}"
+    # Pass 2: Hint + Universal v4 Vision prompt (never forces wrong type, NO noisy 'vw' hint)
+    hint = guess_type_hint(combined_ocr, stats)
+    vl_prompt = build_vision_prompt(hint, chunk_summary or combined_ocr)
 
     vision_res = await safe_dual_manager.ingest_vision_once(
         [vl_thumb_uri],
@@ -339,7 +353,7 @@ async def ingest_image_bytes(
         temperature=VISION_TEMPERATURE,
     )
     raw_vision_text = sanitize_vision_text(validate_vision_output(vision_res.get("text", ""), ocr_words)) if vision_res.get("ok") else ""
-    vjson = _parse_json_object(raw_vision_text) if raw_vision_text else None
+    vjson = parse_json_safe(raw_vision_text) or None
     vision_ok = bool(vision_res.get("ok") and raw_vision_text)
 
     if vision_ok:
@@ -353,13 +367,13 @@ async def ingest_image_bytes(
         if any(r in probe_reasons for r in ("dot_slash_collapse", "prompt_or_html_leak")):
             vision_res2 = await safe_dual_manager.ingest_vision_once(
                 [vl_thumb_uri],
-                "Describe the subject, hair, clothing, objects, colors, and style concisely in 1 clean JSON object.",
+                "Describe subject_type, summary, objects, colors, and visible text cleanly in 1 JSON object.",
                 max_tokens=VISION_CHAT_MAX_TOKENS,
                 timeout_sec=VISION_TIMEOUT_SEC,
                 temperature=0.0,
             )
             rt2 = sanitize_vision_text(vision_res2.get("text", "")) if vision_res2.get("ok") else ""
-            vj2 = _parse_json_object(rt2) if rt2 else None
+            vj2 = parse_json_safe(rt2) or None
             if rt2 and validate_depth_schema({"summary": (vj2 or {}).get("summary") or rt2}, has_face=False)[0]:
                 raw_vision_text, vjson, vision_ok = rt2, vj2, True
             else:
@@ -368,10 +382,12 @@ async def ingest_image_bytes(
     prelim_type = classify_image_type("", combined_ocr, fj)
     v_ts = (vjson or {}).get("type_style") if isinstance((vjson or {}).get("type_style"), dict) else {}
     raw_subj = str((vjson or {}).get("subject_type") or v_ts.get("subject_type") or "").strip().lower()
-    if raw_subj in ("character", "photo", "illustration", "diagram", "document", "screenshot", "logo", "meme", "anime"):
-        subj_type = "illustration" if raw_subj == "anime" else raw_subj
+    if raw_subj in ("character", "photo", "illustration", "diagram", "document", "screenshot", "logo", "meme", "anime", "manga", "chart", "code_screenshot", "table", "product"):
+        subj_type = raw_subj
     elif has_face:
-        subj_type = "illustration" if face_info["is_monochrome"] else "photo"
+        subj_type = "illustration" if is_monochrome else "photo"
+    elif hint in ("screenshot", "diagram", "document", "table", "code_screenshot"):
+        subj_type = hint
     elif prelim_type == "diagram":
         subj_type = "diagram"
     elif prelim_type == "text_heavy":
@@ -383,7 +399,14 @@ async def ingest_image_bytes(
     else:
         subj_type = prelim_type
 
-    persons = _normalize_persons((vjson or {}).get("persons"), has_face=has_face)
+    # Code validation gate (fixes wrong diagram->screenshot, color lies, dup texts, numbers)
+    pre_v4 = dict(vjson or {})
+    pre_v4.setdefault("subject_type", subj_type)
+    pre_v4.setdefault("type_specific", (vjson or {}).get("type_specific") or {})
+    facts_v4 = validate_and_fix(pre_v4, combined_ocr, stats)
+    subj_type = facts_v4["subject_type"] if facts_v4.get("subject_type") != "other" else subj_type
+
+    persons = _normalize_persons(facts_v4.get("persons") or (vjson or {}).get("persons"), has_face=has_face)
 
     # Pass 3: Cropped detail passes (left bubble 2x OCR + face/hair/mark crop when face/person detected)
     bubble_words: List[str] = []
@@ -402,7 +425,7 @@ async def ingest_image_bytes(
                 temperature=0.0,
             )
             if f_res.get("ok"):
-                fjson = _parse_json_object(sanitize_vision_text(f_res.get("text", "")))
+                fjson = parse_json_safe(sanitize_vision_text(f_res.get("text", "")))
                 if fjson and persons:
                     if fjson.get("hair"):
                         persons[0]["hair"] = fjson["hair"]
@@ -416,9 +439,8 @@ async def ingest_image_bytes(
     if subj_type == "diagram":
         ocr_raw_texts = fj.get("positioned_labels") or fj.get("labels") or ([] if not combined_ocr else [combined_ocr])
     else:
-        ocr_raw_texts = ocr_words or bubble_words or ([] if not combined_ocr else [combined_ocr])
-    vl_texts = [t for t in ((vjson or {}).get("texts") or []) if sum(1 for c in str(t) if c.isalnum()) > 2]
-    final_str_texts = _dedup_str_list(ocr_raw_texts, vl_texts if (ocr_raw_texts or (vjson or {}).get("text_present") is True) else [])
+        ocr_raw_texts = facts_v4.get("texts") or ocr_words or bubble_words or ([] if not combined_ocr else [combined_ocr])
+    final_str_texts = _dedup_str_list(ocr_raw_texts)
     structured_texts = [
         {"text": t, "position": ("left" if face_info["bubble_box"] else "center"), "confidence": 0.78}
         for t in final_str_texts
@@ -426,33 +448,30 @@ async def ingest_image_bytes(
     text_present = bool(structured_texts)
 
     objects = _normalize_objects(
-        (vjson or {}).get("objects") or [],
+        facts_v4.get("objects") or (vjson or {}).get("objects") or [],
         has_bubble=bool(face_info["bubble_box"]),
         extra_shape=base_facts.get("shape", "") if subj_type == "logo" else "",
     )
     colors = (
         ["black", "white"]
-        if face_info["is_monochrome"]
-        else _dedup_str_list(
-            [f"background: {base_facts.get('background', 'unknown')}", f"foreground: {base_facts.get('text_color', 'unknown')}"],
-            (vjson or {}).get("colors") or [],
-        )
+        if is_monochrome
+        else (facts_v4.get("colors") or stats.get("colors") or [])
     )
     vl_style = v_ts or ((vjson or {}).get("style") if isinstance((vjson or {}).get("style"), dict) else {})
-    medium_val = vl_style.get("medium") or ("manga" if (subj_type in ("illustration", "character") and face_info["is_monochrome"]) else subj_type)
-    shading_val = vl_style.get("shading") or ("ink hatching" if face_info["is_monochrome"] else "natural")
+    medium_val = vl_style.get("medium") or ("manga" if (subj_type in ("illustration", "character", "manga") and is_monochrome) else subj_type)
+    shading_val = vl_style.get("shading") or ("ink hatching" if is_monochrome else "natural")
     type_style_obj = {
         "subject_type": subj_type,
         "medium": medium_val,
-        "is_colored": not bool(face_info["is_monochrome"]),
+        "is_colored": bool(is_colored),
         "shading": shading_val,
-        "background": base_facts.get("background", "black/white" if face_info["is_monochrome"] else "unknown"),
+        "background": stats.get("background") or base_facts.get("background", "unknown"),
     }
 
-    missing_fields = list(dict.fromkeys((vjson or {}).get("missing_fields") or []))
+    missing_fields = list(dict.fromkeys(facts_v4.get("missing_fields") or (vjson or {}).get("missing_fields") or []))
     if not text_present and face_info["bubble_box"] and "bubble_text" not in missing_fields:
         missing_fields.append("bubble_text")
-    if face_info["is_monochrome"] and persons and "jacket_color" not in missing_fields:
+    if is_monochrome and persons and "jacket_color" not in missing_fields:
         missing_fields.append("jacket_color")
     ig_raw = (vjson or {}).get("identity_guess") if isinstance((vjson or {}).get("identity_guess"), dict) else {}
     identity_guess = {
@@ -461,20 +480,20 @@ async def ingest_image_bytes(
         "brand": str(ig_raw.get("brand") or ""),
         "confidence": round(float(ig_raw.get("confidence") or 0.0), 2),
     }
-    if subj_type in ("illustration", "character") and float(identity_guess["confidence"]) < 0.6 and "character_name" not in missing_fields:
+    if subj_type in ("illustration", "character", "anime", "manga") and float(identity_guess["confidence"]) < 0.6 and "character_name" not in missing_fields:
         missing_fields.append("character_name")
 
     safe_fallback_summary = (
-        f"{'Black-white ' if face_info['is_monochrome'] else ''}{subj_type} ({capped.width}x{capped.height}px)"
-        + (", ek male/person face visible" if has_face else "")
+        f"{'Black-white ' if is_monochrome else ''}{subj_type} ({capped.width}x{capped.height}px)"
+        + (", person/face visible" if has_face else "")
         + (", left speech bubble visible" if face_info["bubble_box"] else "")
     )
-    summary_val = (vjson or {}).get("summary") or (
+    summary_val = facts_v4.get("summary") or (
         raw_vision_text[:200]
         if (vision_ok and not vjson)
         else (chunk_summary[:220] if chunk_summary else safe_fallback_summary)
     )
-    summary_detail = (vjson or {}).get("summary_detail") or f"{summary_val}. Medium: {medium_val} ({'black-white monochrome' if face_info['is_monochrome'] else 'colored'}). Shading: {shading_val}."
+    summary_detail = (vjson or {}).get("summary_detail") or f"{summary_val}. Medium: {medium_val} ({'black-white monochrome' if is_monochrome else 'colored'}). Shading: {shading_val}."
 
     raw_layout = (vjson or {}).get("layout")
     if isinstance(raw_layout, dict):
@@ -498,9 +517,9 @@ async def ingest_image_bytes(
         "objects": 0.80 if objects else 0.50,
         "texts": txt_conf,
         "bubble_text": txt_conf if face_info["bubble_box"] else 0.80,
-        "style": 0.88 if face_info["is_monochrome"] else 0.72,
+        "style": 0.88 if is_monochrome else 0.72,
         "character_name": identity_guess["confidence"] or (0.75 if "character_name" not in missing_fields else 0.35),
-        "jacket_color": 0.25 if face_info["is_monochrome"] else 0.70,
+        "jacket_color": 0.25 if is_monochrome else 0.70,
     }
     src_map = {
         "summary": "vision" if vision_ok else "ocr",
@@ -508,7 +527,7 @@ async def ingest_image_bytes(
         "objects": "vision" if vision_ok else "code",
         "texts": "ocr",
         "colors": "code",
-        "style": "code" if face_info["is_monochrome"] else "vision",
+        "style": "code" if is_monochrome else "vision",
     }
     miss_map = {k: (k in missing_fields or conf_map.get(k, 1.0) < 0.6) for k in ("summary", "persons", "texts", "bubble_text", "character_name", "jacket_color")}
     field_meta = {
@@ -516,15 +535,17 @@ async def ingest_image_bytes(
         for k in ("summary", "persons", "texts")
     }
 
-    meta_obj = {"filename": filename, "image_hash": img_h, "width": orig_w, "height": orig_h, "format": img_format, "version": 1}
+    meta_obj = {"filename": filename, "image_hash": img_h, "width": orig_w, "height": orig_h, "format": img_format, "version": 1, "background": stats.get("background", "unknown")}
     universal_json: Dict[str, Any] = {
-        "schema_version": "v3",
+        "schema_version": "v4",
         "image_hash": img_h,
         "version": 1,
         "file_type": "image",
         "meta": meta_obj,
         "subject_type": subj_type,
+        "is_colored": bool(is_colored),
         "type_style": type_style_obj,
+        "type_specific": facts_v4.get("type_specific") or {},
         "summary": summary_val,
         "summary_detail": summary_detail,
         "persons": persons,
@@ -532,9 +553,11 @@ async def ingest_image_bytes(
         "texts": structured_texts,
         "text_present": text_present,
         "colors": colors,
-        "color_breakdown": {"background": type_style_obj["background"], "main_colors": colors, "outfit_color": "unknown (monochrome)" if face_info["is_monochrome"] else "see colors"},
+        "color_breakdown": {"background": type_style_obj["background"], "main_colors": colors, "outfit_color": "unknown (monochrome)" if is_monochrome else "see colors"},
         "layout": layout_obj,
         "identity_guess": identity_guess,
+        "numbers_in_image": facts_v4.get("numbers_in_image") or [],
+        "percentages": facts_v4.get("percentages") or [],
         "missing_fields": missing_fields,
         "confidence": conf_map,
         "source": src_map,
@@ -571,6 +594,8 @@ async def ingest_image_bytes(
         if any(r in _val_reasons for r in ("dot_slash_collapse", "prompt_or_html_leak")):
             universal_json["summary"] = safe_fallback_summary
 
+    universal_json["compressed_facts"] = compress_facts(universal_json, max_chars=1600)
+
     header_lines = render_image_facts_header(
         universal_json,
         filename=filename,
@@ -590,7 +615,7 @@ async def ingest_image_bytes(
             "format": img_format,
             "subject_type": universal_json["subject_type"],
             "vision_model": universal_json["vision_model"],
-            "schema_version": "v3",
+            "schema_version": "v4",
             "version": universal_json["version"],
             "confidence": overall_conf,
             "timed_out": bool(vision_res.get("timed_out")),
@@ -656,10 +681,7 @@ async def re_extract_only(
                 updated["text_present"] = False
                 updated = add_new_data(updated, "bubble_text", "not visible", 0.35, "crop")
     elif crop_uri:
-        focused_q = (
-            f"Inspect this cropped image region and answer concisely ONLY for '{fn}': {user_prompt or fn}. "
-            "Do NOT guess unseen details; if not visible say 'not clearly visible'."
-        )
+        focused_q = second_pass_prompt([fn], user_prompt or fn)
         vl_r = await safe_dual_manager.ingest_vision_once(
             [crop_uri],
             focused_q,

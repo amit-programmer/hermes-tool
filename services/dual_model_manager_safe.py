@@ -122,8 +122,14 @@ def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
     if not is_media:
         return False
 
-    if '"vision_model": "baseline"' in doc or (
-        ("[IMAGE FACTS]" in doc or "[UNIVERSAL MEDIA JSON]" in doc) and '"schema_version": "v3"' not in doc
+    if (
+        '"vision_model":"baseline"' in doc
+        or '"vision_model": "baseline"' in doc
+        or (
+            ("[IMAGE FACTS]" in doc or "[UNIVERSAL MEDIA JSON]" in doc)
+            and '"schema_version":"v4"' not in doc
+            and '"schema_version": "v4"' not in doc
+        )
     ):
         return True
 

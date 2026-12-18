@@ -187,6 +187,12 @@ from services.image_qa_guard import (
     validate_json_keys_strict,
 )
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
+from services.universal_image_v4 import (
+    build_answer_prompt,
+    check_answer,
+    compress_facts,
+    route_decision,
+)
 from services.universal_ingest import (
     ingest_audio_bytes,
     ingest_image_bytes,
@@ -597,9 +603,9 @@ async def generate_on_zerogpu(prompt_text: str, max_tokens: int = 500) -> str:
     return await loop.run_in_executor(None, generate_on_gpu_heavy, prompt_text, max_tokens)
 
 def _resolve_chat_intent(msg: str, cache_cat: str) -> str:
-    """Resolve 'coding' vs 'nontech' without letting diagram terms (database/json) hijack image Q&A."""
+    """Use v4 route_decision: lock image Q&A to vision; only enter coding on explicit code requests."""
     if cache_cat in ("image", "video"):
-        if is_image_code_build_request(msg):
+        if route_decision(True, msg) == "vision_then_coding" or is_image_code_build_request(msg):
             return "coding"
         return "nontech"
     return "coding" if is_coding(msg) else "nontech"
@@ -712,9 +718,15 @@ async def handle_chat(
         guidance_lines.append(f"USER CORRECTION FOR THIS RETRY (MUST FOLLOW): {reason_txt}")
     gen_msg = f"{msg}\n\n[Apply User Feedback Fix: {reason_txt}]" if reason_txt else msg
     gen_doc_base = doc_text
+    compressed_v4 = ""
     if cache_cat == "image" and isinstance(facts_json, dict):
+        compressed_v4 = str(facts_json.get("compressed_facts") or compress_facts(facts_json, max_chars=1600))
+        if want == "coding":
+            # v4 vision_then_coding: send compressed facts (~400 tokens) instead of bloated raw JSON
+            gen_doc_base = f"[COMPRESSED IMAGE FACTS]\n{compressed_v4}"
         ts_meta = facts_json.get("type_style") if isinstance(facts_json.get("type_style"), dict) else {}
-        if ts_meta.get("is_colored") is False:
+        is_col_flag = facts_json.get("is_colored") if facts_json.get("is_colored") is not None else ts_meta.get("is_colored")
+        if is_col_flag is False:
             gen_doc_base = f"{gen_doc_base}\n[COLOR FACT: is_colored=false (black-white monochrome image), exact clothing/jacket color cannot be known.]".strip()
     if guidance_lines:
         g_block = "USER STYLE & FEEDBACK RULES:\n" + "\n".join(guidance_lines)
@@ -833,7 +845,7 @@ async def handle_chat(
                                 "If any key is unclear or uncolored, set value to 'not clearly visible'. No extra keys, no prose outside JSON.]"
                             )
                             thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash) if cache_cat == "image" else ""
-                            is_v3_depth = isinstance(facts_json, dict) and facts_json.get("schema_version") == "v3"
+                            is_v3_depth = isinstance(facts_json, dict) and facts_json.get("schema_version") in ("v3", "v4")
                             if thumb_b64 and not is_v3_depth:
                                 used_vision_model = True
                                 raw_j = await safe_dual_manager.generate_vision_safe(
@@ -868,7 +880,7 @@ async def handle_chat(
                             if (
                                 thumb_b64
                                 and isinstance(facts_json, dict)
-                                and facts_json.get("schema_version") == "v3"
+                                and facts_json.get("schema_version") in ("v3", "v4")
                                 and trig_field
                             ):
                                 logger.info(f"[DepthUpdate v3] Cropped re-extract for field='{trig_field}'...")
@@ -917,8 +929,9 @@ async def handle_chat(
                                 )
                         else:
                             nt_kwargs = {"allow_continue": False} if cache_cat == "image" else {}
+                            prompt_for_ans = build_answer_prompt(gen_msg, compressed_v4) if (cache_cat == "image" and compressed_v4) else gen_msg
                             ans = await safe_dual_manager.generate_nontech_v2(
-                                gen_msg,
+                                prompt_for_ans,
                                 max_tokens=effective_max,
                                 history=bounded_history,
                                 history_text=history_text,
@@ -927,9 +940,10 @@ async def handle_chat(
                             )
                             if cache_cat == "image" and ans and not used_vision_model:
                                 ok_facts, bad_words = validate_image_answer(ans, doc_text, msg)
-                                if not ok_facts:
-                                    logger.warning(f"[ImageGuard] Hallucinated entities {bad_words} outside facts; regenerating strictly (max 1)...")
-                                    strict_p = build_strict_image_regen_prompt(gen_msg, doc_text, bad_words)
+                                v4_flags = check_answer(ans, facts_json or {}, doc_text)
+                                if (not ok_facts) or v4_flags:
+                                    logger.warning(f"[ImageGuard v4] Issues detected (bad_words={bad_words}, flags={v4_flags}); regenerating strictly (max 1)...")
+                                    strict_p = build_strict_image_regen_prompt(gen_msg, compressed_v4 or doc_text, bad_words + v4_flags)
                                     retry_ans = await safe_dual_manager.generate_nontech_v2(
                                         strict_p,
                                         max_tokens=effective_max,
@@ -939,7 +953,9 @@ async def handle_chat(
                                         allow_continue=False,
                                     )
                                     ok_retry, _ = validate_image_answer(retry_ans, doc_text, msg)
-                                    ans = retry_ans if (ok_retry and retry_ans) else build_grounded_fallback_answer(facts_json, doc_text, msg)
+                                    retry_flags = check_answer(retry_ans, facts_json or {}, doc_text)
+                                    bad_retry_num = any(f.startswith("invented_number:") for f in retry_flags)
+                                    ans = retry_ans if (ok_retry and not bad_retry_num and retry_ans) else build_grounded_fallback_answer(facts_json, doc_text, msg)
                     except Exception:
                         if web_res and web_res.get("answer"):
                             ans = web_res["answer"][:600]
@@ -2423,8 +2439,8 @@ async def extract_file_endpoint(
                     pass
             return JSONResponse(status_code=400, content={"success": False, "error": f"Security Block: {sec_msg}", "extracted_text": ""})
 
-        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check (v3 10-section schema; invalidate stale entries)
-        cached_res = get_from_cache(cache_name_key, "extract_v3")
+        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check (v4 universal schema; invalidate stale entries)
+        cached_res = get_from_cache(cache_name_key, "extract_v4")
         if cached_res and isinstance(cached_res, dict):
             ext_txt_c = cached_res.get("extracted_text", "")
             d_type_c = classify_doc_type(filename, ext_txt_c)
@@ -2477,7 +2493,7 @@ async def extract_file_endpoint(
                     neon_res["session_id"] = session_id
                     neon_res["pinned_to_session"] = True
                     neon_res["doc_id"] = pinned_doc.doc_id
-                save_to_cache(cache_name_key, "extract_v3", neon_res)
+                save_to_cache(cache_name_key, "extract_v4", neon_res)
                 return JSONResponse(status_code=200, content=neon_res)
             logger.info(f"[CacheVersioning] Ignoring stale/baseline Neon entry for '{filename}' ({content_hash}); auto re-ingesting...")
 
@@ -2503,9 +2519,9 @@ async def extract_file_endpoint(
             res["pinned_to_session"] = True
             res["doc_id"] = pinned_doc.doc_id
 
-        # 5. STEP 4: Cache the extraction scoped by content hash (v3 namespace)
+        # 5. STEP 4: Cache the extraction scoped by content hash (v4 namespace)
         if res.get("success", True):
-            save_to_cache(cache_name_key, "extract_v3", res)
+            save_to_cache(cache_name_key, "extract_v4", res)
 
         resp_payload = {k: v for k, v in res.items() if k != "_thumbnail_b64"}
         return JSONResponse(status_code=200, content=resp_payload)

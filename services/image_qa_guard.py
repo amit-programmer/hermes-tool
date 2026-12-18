@@ -80,13 +80,13 @@ def extract_facts_json_from_doc(doc_text: str) -> Optional[Dict[str, Any]]:
 
 
 def is_stale_media_cache(ext_txt: str, doc_type: str = "") -> bool:
-    """Fix 5 & Rule 4: Invalidate cached/Neon image entries built with baseline or pre-v3 schema so they auto re-ingest."""
+    """Fix 5 & Rule 4: Invalidate cached/Neon image entries built with baseline or pre-v4 schema so they auto re-ingest."""
     txt = ext_txt or ""
     dt = (doc_type or "").lower()
     if dt == "image" or "[IMAGE FACTS]" in txt or "Image Document:" in txt[:250]:
-        if '"vision_model": "baseline"' in txt:
+        if '"vision_model":"baseline"' in txt or '"vision_model": "baseline"' in txt:
             return True
-        if '"schema_version": "v3"' not in txt:
+        if '"schema_version":"v4"' not in txt and '"schema_version": "v4"' not in txt:
             return True
     return False
 
@@ -328,6 +328,11 @@ def format_image_json_response(facts_json: Optional[Dict[str, Any]], doc_text: s
         if str(cleaned.get("subject_type") or cleaned.get("image_type") or "").lower() != "diagram":
             for diag_k in ("clients", "server", "frameworks", "storage", "arrows", "specific_db", "specific_cloud", "box_count", "labels", "positioned_labels"):
                 cleaned.pop(diag_k, None)
+            if isinstance(cleaned.get("type_specific"), dict):
+                tspec = dict(cleaned["type_specific"])
+                for dk in ("arrows", "clients", "server", "storage"):
+                    tspec.pop(dk, None)
+                cleaned["type_specific"] = tspec
         return "```json\n" + json.dumps(cleaned, ensure_ascii=False, indent=2) + "\n```"
     fallback = {"raw_facts": (doc_text or "")[:1200]}
     return "```json\n" + json.dumps(fallback, ensure_ascii=False, indent=2) + "\n```"
@@ -363,7 +368,8 @@ def check_missing_fact_question(
             return f"Image me exact font family ka naam mention nahi hai (visual weight: {weight})."
 
     ts = fj.get("type_style") if isinstance(fj.get("type_style"), dict) else {}
-    is_mono = ts.get("is_colored") is False or (isinstance(fj.get("style"), dict) and fj["style"].get("color_scheme") == "black-white")
+    colored_flag = fj.get("is_colored") if fj.get("is_colored") is not None else ts.get("is_colored")
+    is_mono = (colored_flag is False) or (isinstance(fj.get("style"), dict) and fj["style"].get("color_scheme") == "black-white")
     asks_garment_color = any(k in p for k in ("jacket", "shirt", "coat", "kapde", "outfit", "dress")) and any(c in p for c in ("color", "colour", "rang"))
     asks_other_details = any(k in p for k in ("weapon", "sword", "gun", "hand", "action", "bubble", "hair", "mark", "series", "kaun hai"))
     if is_mono and asks_garment_color and not asks_other_details:

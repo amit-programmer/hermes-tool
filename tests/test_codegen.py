@@ -917,7 +917,7 @@ def test_image_video_and_lazy_moondream_vision():
         img_left.save(buf, format="PNG")
         ing_res = asyncio.run(ingest_image_bytes("dsa.png", buf.getvalue(), size_kb=5.0))
         ujson = ing_res["universal_json"]
-        assert ujson["file_type"] == "image" and ujson["schema_version"] == "v3"
+        assert ujson["file_type"] == "image" and ujson["schema_version"] == "v4"
         for req_k in ("schema_version", "meta", "type_style", "file_type", "subject_type", "summary", "persons", "objects", "colors", "text_present", "texts", "layout", "identity_guess", "missing_fields", "confidence", "source", "missing", "vision_model"):
             assert req_k in ujson
         assert "specific_db" not in ujson and "specific_cloud" not in ujson
@@ -1175,7 +1175,7 @@ def test_6_universal_image_fixes_v2():
     try:
         ing = asyncio.run(ui_mod.ingest_image_bytes("anime.jpg", anime_bytes, size_kb=12.0))
         uj = ing["universal_json"]
-        assert uj["schema_version"] == "v3"
+        assert uj["schema_version"] == "v4"
         assert uj["vision_model"] == "Qwen2-VL-2B"
         assert uj["subject_type"] == "character"
         assert uj["text_present"] is False and uj["texts"] == []
@@ -1189,9 +1189,9 @@ def test_6_universal_image_fixes_v2():
         assert needs_vision_model("is image me character kya pehna hai?", ing["extracted_text"]) is False
         assert needs_vision_model("is character ka naam aur series kya hai?", ing["extracted_text"]) is True
 
-        # Fix 5: Cache versioning invalidates old baseline or pre-v3 entries
+        # Fix 5: Cache versioning invalidates old baseline or pre-v4 entries
         assert is_stale_media_cache('{"vision_model": "baseline"}', "image") is True
-        assert is_stale_media_cache('{"schema_version": "v2", "vision_model": "Qwen2-VL-2B"}', "image") is True
+        assert is_stale_media_cache('{"schema_version": "v3", "vision_model": "Qwen2-VL-2B"}', "image") is True
         assert is_stale_media_cache("[IMAGE FACTS]\ntext: DSA", "image") is True
         assert is_stale_media_cache(ing["extracted_text"], "image") is False
     finally:
@@ -1289,7 +1289,7 @@ def test_depth_v3_dudo_manga_6_prompts():
     try:
         res = asyncio.run(ui_mod.ingest_image_bytes("dudo.jpg", panel_bytes, size_kb=8.0))
         uj = res["universal_json"]
-        assert uj["schema_version"] == "v3" and uj["version"] == 1
+        assert uj["schema_version"] == "v4" and uj["version"] == 1
         assert uj["type_style"]["subject_type"] == "illustration"
         assert uj["type_style"]["is_colored"] is False
         assert uj["colors"] == ["black", "white"]
@@ -1333,6 +1333,82 @@ def test_depth_v3_dudo_manga_6_prompts():
         ui_mod.safe_dual_manager.ingest_vision_once = orig_iv
 
 
+def test_universal_image_v4_all_types():
+    """Verify universal_image_v4: pixel truth, diagram->screenshot fix, arrow strip, text dedup, compact facts, invent check, and vision lock."""
+    from PIL import Image, ImageDraw
+    from services.universal_image_v4 import (
+        build_answer_prompt,
+        build_vision_prompt,
+        check_answer,
+        compress_facts,
+        crop_boxes,
+        guess_type_hint,
+        parse_json_safe,
+        pixel_stats,
+        route_decision,
+        second_pass_prompt,
+        validate_and_fix,
+    )
+
+    # 1. Colored image vs grayscale pixel_stats truth
+    colored_img = Image.new("RGB", (400, 220), (15, 25, 45))
+    ImageDraw.Draw(colored_img).rectangle((20, 20, 200, 140), fill=(35, 190, 85))
+    st_col = pixel_stats(colored_img)
+    assert st_col["is_colored"] is True and st_col["send_width"] == 1280
+
+    mono_img = Image.new("RGB", (200, 300), (20, 20, 20))
+    ImageDraw.Draw(mono_img).ellipse((10, 40, 80, 120), fill=(245, 245, 245))
+    st_mono = pixel_stats(mono_img)
+    assert st_mono["is_colored"] is False and st_mono["send_width"] == 1024
+
+    # 2. Wrong 'diagram' on GitHub/profile screenshot -> fixed to 'screenshot', arrows/clients/server stripped, duplicates collapsed
+    scr_ocr = "Profile\nFollowers 120\nContributions: 315\nSettings\nSearch"
+    hint_scr = guess_type_hint(scr_ocr, st_col)
+    assert hint_scr == "screenshot"
+    assert "Verify" in build_vision_prompt(hint_scr, scr_ocr) or "Hint" in build_vision_prompt(hint_scr, scr_ocr)
+
+    raw_bad_vision = '''```json
+    {
+      "subject_type": "diagram",
+      "summary": "Black-white monochrome diagram with arrows",
+      "colors": ["black", "white"],
+      "texts": ["Contributions: 315 - left (white)", "Contributions: 315", "Followers 120"],
+      "type_specific": {"arrows": ["A->B"], "clients": ["App"], "ui_elements": ["Search bar"]},
+      "arrows": ["X->Y"]
+    }
+    ```'''
+    parsed = parse_json_safe(raw_bad_vision)
+    fixed = validate_and_fix(parsed, scr_ocr, st_col)
+    assert fixed["subject_type"] == "screenshot"
+    assert fixed["is_colored"] is True
+    assert fixed["colors"] != ["black", "white"]
+    assert "arrows" not in fixed and "arrows" not in fixed["type_specific"]
+    assert "clients" not in fixed["type_specific"]
+    assert fixed["texts"].count("Contributions: 315") == 1
+    assert "315" in fixed["numbers_in_image"] and "120" in fixed["numbers_in_image"]
+
+    # 3. Compact facts compression (<< 1600 chars) + answer guard catches invented number 123456789 & false refusal
+    cf = compress_facts(fixed)
+    assert len(cf) <= 1600 and "315" in cf
+    prompt_ans = build_answer_prompt("Kitne contributions hain?", cf)
+    assert "Image facts" in prompt_ans
+    flags_inv = check_answer("Total 123456789 contributions dikh rahe hain.", fixed, scr_ocr)
+    assert "invented_number:123456789" in flags_inv
+    flags_ref = check_answer("Image me nahi dikh raha.", fixed, scr_ocr)
+    assert "refused_but_facts_exist" in flags_ref
+
+    # 4. Real architecture diagram still gets hint='diagram'; manga locks to 'vision'; explicit code request -> 'vision_then_coding'
+    assert guess_type_hint("Client -> API Gateway -> Server -> Database architecture", st_col) == "diagram"
+    assert route_decision(True, "Manga character ka hairstyle aur bubble batao") == "vision"
+    assert route_decision(True, "Is layout ka python script banao / iska code do") == "vision_then_coding"
+    assert route_decision(False, "Express API banao") == "normal"
+
+    # 5. Crop boxes & second pass prompt
+    boxes = crop_boxes(400, 300)
+    assert boxes["left"] == (0, 0, 200, 300) and boxes["top"] == (0, 0, 400, 100)
+    assert "bubble_text" in second_pass_prompt(["bubble_text"], "Bubble me kya likha hai?")
+
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -1362,4 +1438,5 @@ if __name__ == '__main__':
     test_universal_vision_pipeline_and_fixes()
     test_6_universal_image_fixes_v2()
     test_depth_v3_dudo_manga_6_prompts()
+    test_universal_image_v4_all_types()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")
