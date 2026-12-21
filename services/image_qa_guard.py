@@ -80,13 +80,13 @@ def extract_facts_json_from_doc(doc_text: str) -> Optional[Dict[str, Any]]:
 
 
 def is_stale_media_cache(ext_txt: str, doc_type: str = "") -> bool:
-    """Fix 5 & Rule 4: Invalidate cached/Neon image entries built with baseline or pre-v4 schema so they auto re-ingest."""
+    """Fix 5 & Rule 4: Invalidate cached/Neon image entries built with baseline or pre-v5 schema so they auto re-ingest."""
     txt = ext_txt or ""
     dt = (doc_type or "").lower()
     if dt == "image" or "[IMAGE FACTS]" in txt or "Image Document:" in txt[:250]:
         if '"vision_model":"baseline"' in txt or '"vision_model": "baseline"' in txt:
             return True
-        if '"schema_version":"v4"' not in txt and '"schema_version": "v4"' not in txt:
+        if '"schema_version":"v5"' not in txt and '"schema_version": "v5"' not in txt:
             return True
     return False
 

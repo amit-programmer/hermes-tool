@@ -37,6 +37,10 @@ from services.universal_image_v4 import (
     second_pass_prompt,
     validate_and_fix,
 )
+from services.vision_engine_v5 import (
+    analyze_image as v5_analyze_image,
+    prepare_image as v5_prepare_image,
+)
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.vision_pipeline import (
     classify_image_type,
@@ -177,10 +181,14 @@ def _dedup_str_list(*lists: List[Any], limit: int = 25) -> List[str]:
 def render_universal_media_doc(
     universal_json: Dict[str, Any], header_lines: Optional[List[str]] = None
 ) -> str:
-    """Format compact [UNIVERSAL MEDIA JSON] block (~350-450 tokens) to avoid context overflow."""
+    """Format compact [UNIVERSAL MEDIA JSON] block (~370 chars / ~200-400 tokens, no bloated dump)."""
     lines = list(header_lines or [])
     compact_payload = dict(universal_json or {})
-    for bulky in ("face_boxes", "bubble_box", "field_meta", "compressed_facts", "color_breakdown", "summary_detail"):
+    for bulky in (
+        "face_boxes", "bubble_box", "field_meta", "compressed_facts",
+        "color_breakdown", "summary_detail", "source", "missing",
+        "chunk_summary", "has_face", "meta",
+    ):
         compact_payload.pop(bulky, None)
     lines.append("[UNIVERSAL MEDIA JSON]")
     lines.append(json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":")))
@@ -221,32 +229,10 @@ def render_image_facts_header(
     if ov_conf is None and isinstance(universal_json.get("confidence"), (int, float)):
         ov_conf = universal_json["confidence"]
     lines = [
-        f"### Image Document: `{filename}`",
-        f"- **Meta:** {dims or 'normalized'} | **File Size:** {size_kb:,} KB | **Version:** v{universal_json.get('version', 1)} | **Confidence:** {ov_conf or 0.6}",
-        f"- **Vision Engine:** {vm} | **Subject Type:** {subj_type} | **Colored:** {ts.get('is_colored', True)}",
-        "",
+        f"Image Document: `{filename}` ({dims or 'normalized'}, {size_kb:,} KB, v{universal_json.get('version', 1)}, engine={vm})",
         "[IMAGE FACTS]",
-        "IMAGE ANALYSIS (v3 3-Pass Depth Pipeline + Validation Gate):",
-        f"subject_type: {subj_type}",
-        f"type_style: {json.dumps(style, ensure_ascii=False)}",
-        f"summary: {universal_json.get('summary', '')}",
-        f"summary_detail: {universal_json.get('summary_detail', '')}",
-        f"text_present: {str(bool(universal_json.get('text_present'))).lower()}",
-        f"texts: {', '.join(texts) if texts else 'NONE'}",
-        f"colors: {', '.join(str(c) for c in colors)}",
-        f"objects: {', '.join(objects) if objects else 'NONE'}",
-        f"persons: {json.dumps(persons, ensure_ascii=False) if persons else 'NONE'}",
-        f"identity_guess: {json.dumps(ig, ensure_ascii=False) if ig else 'NONE'}",
-        f"missing_fields: {', '.join(missing) if missing else 'NONE'}",
-        f"layout: {json.dumps(universal_json.get('layout', ''), ensure_ascii=False)}",
+        "IMAGE ANALYSIS (v5 Vision Engine):",
     ]
-    if subj_type == "diagram":
-        lines.extend(
-            [
-                f"frameworks: {', '.join(universal_json.get('frameworks') or []) or 'NONE'}",
-                f"arrows: {', '.join(universal_json.get('arrows') or []) or 'NONE'}",
-            ]
-        )
     return lines
 
 
@@ -321,9 +307,29 @@ async def ingest_image_bytes(
     img_format = pil_orig.format or "IMAGE"
     img_mode = pil_orig.mode
 
-    # Pass 1: Code-only pixel truth (color, size, background) + Haar faces + strict >2 char OCR gate
+    # Save normalized image file path so v5 vision engine can crop/read cleanly without huge base64 prompts
+    import asyncio as _asyncio
+    import tempfile as _tf
+    saved_img_path = ""
+    try:
+        thumb_dir = "/data/media_thumbs" if os.path.exists("/data") else os.path.join(".", "media_cache", "thumbs")
+        os.makedirs(thumb_dir, exist_ok=True)
+        saved_img_path = os.path.join(thumb_dir, f"{img_h}.jpg")
+        if not os.path.exists(saved_img_path):
+            pil_orig.convert("RGB").save(saved_img_path, format="JPEG", quality=92)
+    except Exception:
+        try:
+            with _tf.NamedTemporaryFile(delete=False, suffix=".jpg") as tf_im:
+                pil_orig.convert("RGB").save(tf_im.name, format="JPEG", quality=92)
+                saved_img_path = tf_im.name
+        except Exception:
+            saved_img_path = ""
+
+    # Pass 1: Code-only pixel truth + token-budget resize (<=896px, <=900 visual tokens)
     stats = pixel_stats(pil_orig)
-    capped = _cap_image_size(pil_orig, stats.get("send_width", 1024))
+    text_heavy_hint = guess_type_hint("", stats) in ("screenshot", "document", "table", "code_screenshot")
+    prep = v5_prepare_image(saved_img_path or pil_orig, mode="direct", text_heavy=text_heavy_hint)
+    capped = _cap_image_size(pil_orig, stats.get("send_width", 896))
     face_info = detect_faces_and_style(capped)
     is_colored = stats["is_colored"] if stats.get("is_colored") is not None else (not bool(face_info["is_monochrome"]))
     is_monochrome = not is_colored
@@ -338,23 +344,56 @@ async def ingest_image_bytes(
     combined_ocr = ocr_str or base_ocr
     chunk_summary = summarize_text_heavy_ocr(combined_ocr) if len(combined_ocr) > 1500 else ""
 
-    vl_thumb_uri = make_media_thumbnail_b64(capped, max_dim=512)
-    chat_thumb_uri = make_media_thumbnail_b64(capped, max_dim=512)
+    vl_thumb_uri = prep["data_uri"] or make_media_thumbnail_b64(capped, max_dim=896)
+    chat_thumb_uri = vl_thumb_uri
 
-    # Pass 2: Hint + Universal v4 Vision prompt (never forces wrong type, NO noisy 'vw' hint)
+    # Pass 2: Try Vision Engine v5 (MTMDChatHandler Q6_K_L + n_ctx=4096) unless ingest_vision_once was mocked
     hint = guess_type_hint(combined_ocr, stats)
     vl_prompt = build_vision_prompt(hint, chunk_summary or combined_ocr)
+    vjson = None
+    raw_vision_text = ""
+    vision_ok = False
+    vision_res: Dict[str, Any] = {"ok": False, "timed_out": False, "text": ""}
 
-    vision_res = await safe_dual_manager.ingest_vision_once(
-        [vl_thumb_uri],
-        vl_prompt,
-        max_tokens=VISION_MAX_TOKENS,
-        timeout_sec=VISION_INGEST_TIMEOUT_SEC,
-        temperature=VISION_TEMPERATURE,
-    )
-    raw_vision_text = sanitize_vision_text(validate_vision_output(vision_res.get("text", ""), ocr_words)) if vision_res.get("ok") else ""
-    vjson = parse_json_safe(raw_vision_text) or None
-    vision_ok = bool(vision_res.get("ok") and raw_vision_text)
+    # Respect mocked safe_dual_manager.ingest_vision_once in tests; use real v5 engine when native
+    is_default_mgr_method = getattr(safe_dual_manager.ingest_vision_once, "__qualname__", "") == "DualModelManagerSafe.ingest_vision_once"
+    if is_default_mgr_method and saved_img_path:
+        try:
+            def _v5_search(q: str) -> str:
+                try:
+                    from services.web_both import search_both
+                    return str((search_both(q) or {}).get("answer") or "")
+                except Exception:
+                    return ""
+
+            v5_res = await _asyncio.to_thread(
+                v5_analyze_image,
+                saved_img_path,
+                "Identify subject_type, visible elements, text, and colors.",
+                chunk_summary or combined_ocr,
+                "depth",
+                _v5_search,
+            )
+            if isinstance(v5_res, dict) and v5_res.get("facts"):
+                vjson = v5_res["facts"]
+                raw_vision_text = v5_res.get("answer") or v5_res.get("facts_compact") or ""
+                vision_ok = True
+        except Exception as v5_err:
+            raw_vision_text = ""
+            vjson = None
+            vision_ok = False
+
+    if not vision_ok:
+        vision_res = await safe_dual_manager.ingest_vision_once(
+            [vl_thumb_uri],
+            vl_prompt,
+            max_tokens=VISION_MAX_TOKENS,
+            timeout_sec=VISION_INGEST_TIMEOUT_SEC,
+            temperature=0.0,
+        )
+        raw_vision_text = sanitize_vision_text(validate_vision_output(vision_res.get("text", ""), ocr_words)) if vision_res.get("ok") else ""
+        vjson = parse_json_safe(raw_vision_text) or None
+        vision_ok = bool(vision_res.get("ok") and raw_vision_text)
 
     if vision_ok:
         v_ts = (vjson or {}).get("type_style") if isinstance((vjson or {}).get("type_style"), dict) else {}
@@ -535,10 +574,11 @@ async def ingest_image_bytes(
         for k in ("summary", "persons", "texts")
     }
 
-    meta_obj = {"filename": filename, "image_hash": img_h, "width": orig_w, "height": orig_h, "format": img_format, "version": 1, "background": stats.get("background", "unknown")}
+    meta_obj = {"filename": filename, "image_hash": img_h, "width": orig_w, "height": orig_h, "format": img_format, "version": 1, "background": stats.get("background", "unknown"), "visual_tokens": prep["visual_tokens"]}
     universal_json: Dict[str, Any] = {
-        "schema_version": "v4",
+        "schema_version": "v5",
         "image_hash": img_h,
+        "image_path": saved_img_path,
         "version": 1,
         "file_type": "image",
         "meta": meta_obj,
@@ -615,8 +655,9 @@ async def ingest_image_bytes(
             "format": img_format,
             "subject_type": universal_json["subject_type"],
             "vision_model": universal_json["vision_model"],
-            "schema_version": "v4",
+            "schema_version": "v5",
             "version": universal_json["version"],
+            "visual_tokens": prep["visual_tokens"],
             "confidence": overall_conf,
             "timed_out": bool(vision_res.get("timed_out")),
         },

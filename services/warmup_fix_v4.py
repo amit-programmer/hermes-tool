@@ -41,6 +41,13 @@ async def keep_warm_loop():
                 logger.debug("[KeepWarm V4] Skipping warm tick: model is busy.")
                 continue
             target = dual_manager.current_type or "coding"
+            try:
+                from services.vision_engine_v5 import is_vision_loaded
+                if is_vision_loaded():
+                    logger.debug("[KeepWarm V4] Vision engine v5 loaded; keeping vision resident (no swap).")
+                    continue
+            except Exception:
+                pass
             if target == "vision":
                 await dual_manager.unload_if_vision_idle()
                 continue

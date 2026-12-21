@@ -59,11 +59,11 @@ from services.universal_code_templates import get_template
 
 NONTECH_MAX_TOKENS = 300
 CODING_MAX_TOKENS = 800
-VISION_CHAT_MAX_TOKENS = 120
-VISION_MAX_TOKENS = 220
-VISION_N_CTX = 2048
-VISION_TEMPERATURE = 0.0
-VISION_REPEAT_PENALTY = 1.18
+VISION_CHAT_MAX_TOKENS = 384
+VISION_MAX_TOKENS = 640
+VISION_N_CTX = int(os.getenv("VISION_N_CTX", "4096"))
+VISION_TEMPERATURE = 0.1
+VISION_REPEAT_PENALTY = 1.0
 VISION_TIMEOUT_SEC = float(os.getenv("VISION_TIMEOUT_SEC", "120"))
 VISION_INGEST_TIMEOUT_SEC = float(os.getenv("VISION_INGEST_TIMEOUT_SEC", "180"))
 VISION_IDLE_TIMEOUT = float(os.getenv("VISION_IDLE_TIMEOUT", "300"))
@@ -86,13 +86,13 @@ MODELS = {
     ),
     "vision": (
         os.getenv("QWEN2VL_REPO", "bartowski/Qwen2-VL-2B-Instruct-GGUF"),
-        os.getenv("QWEN2VL_FILE", "Qwen2-VL-2B-Instruct-Q4_K_M.gguf"),
+        os.path.basename(os.getenv("VISION_MODEL_PATH", os.getenv("QWEN2VL_FILE", "Qwen2-VL-2B-Instruct-Q6_K_L.gguf"))),
     ),
 }
 
 VISION_MMPROJ = (
     os.getenv("QWEN2VL_MMPROJ_REPO", "bartowski/Qwen2-VL-2B-Instruct-GGUF"),
-    os.getenv("QWEN2VL_MMPROJ_FILE", "mmproj-Qwen2-VL-2B-Instruct-f16.gguf"),
+    os.path.basename(os.getenv("VISION_MMPROJ_PATH", os.getenv("QWEN2VL_MMPROJ_FILE", "mmproj-Qwen2-VL-2B-Instruct-Q8_0.gguf"))),
 )
 
 
@@ -127,8 +127,8 @@ def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
         or '"vision_model": "baseline"' in doc
         or (
             ("[IMAGE FACTS]" in doc or "[UNIVERSAL MEDIA JSON]" in doc)
-            and '"schema_version":"v4"' not in doc
-            and '"schema_version": "v4"' not in doc
+            and '"schema_version":"v5"' not in doc
+            and '"schema_version": "v5"' not in doc
         )
     ):
         return True
@@ -400,7 +400,13 @@ class DualModelManagerSafe:
 
     def _get_vision_mmproj_path(self) -> str:
         repo, fname = VISION_MMPROJ
-        return self._download_hf_file(repo, fname)
+        try:
+            return self._download_hf_file(repo, fname)
+        except Exception:
+            if fname != "mmproj-Qwen2-VL-2B-Instruct-f16.gguf":
+                logger.warning(f"mmproj '{fname}' not found in {repo}; falling back to mmproj-Qwen2-VL-2B-Instruct-f16.gguf")
+                return self._download_hf_file(repo, "mmproj-Qwen2-VL-2B-Instruct-f16.gguf")
+            raise
 
     def _unload_current_sync(self) -> None:
         """Close C++ handles under _thread_lock before dropping references to prevent GGML_ASSERT."""
@@ -435,34 +441,44 @@ class DualModelManagerSafe:
 
             self._swapping = True
             try:
+                if want_norm != "vision":
+                    try:
+                        from services.vision_engine_v5 import unload_model as _unload_v5
+                        _unload_v5()
+                    except Exception:
+                        pass
                 self._unload_current_sync()
 
                 path = self._get_path(want_norm)
                 from llama_cpp import Llama
 
-                threads = int(os.getenv("CPU_THREADS", "2"))
+                threads = int(os.getenv("VISION_THREADS" if want_norm == "vision" else "CPU_THREADS", "4" if want_norm == "vision" else "2"))
                 threads_batch = int(os.getenv("CPU_THREADS_BATCH", "4"))
                 if want_norm == "vision":
                     import importlib
 
                     lcf = importlib.import_module("llama_cpp.llama_chat_format")
                     handler_cls = (
-                        getattr(lcf, "Qwen25VLChatHandler", None)
+                        getattr(lcf, "MTMDChatHandler", None)
+                        or getattr(lcf, "Qwen25VLChatHandler", None)
                         or getattr(lcf, "Qwen2VLChatHandler", None)
                         or getattr(lcf, "Llava15ChatHandler", None)
                     )
                     if handler_cls is None:
-                        raise RuntimeError("No Qwen2VL/Llava multimodal chat handler found in llama_cpp")
+                        raise RuntimeError("No MTMD/Qwen2VL multimodal chat handler found in llama_cpp")
                     mmproj_path = self._get_vision_mmproj_path()
-                    self._vision_chat_handler = handler_cls(clip_model_path=mmproj_path)
-                    # Rule 1 & CPU safe limits: n_ctx=4096, n_threads=2, n_gpu_layers=0 (CPU only)
+                    try:
+                        self._vision_chat_handler = handler_cls(clip_model_path=mmproj_path, verbose=False)
+                    except TypeError:
+                        self._vision_chat_handler = handler_cls(clip_model_path=mmproj_path)
+                    # Vision Engine v5 limits: n_ctx=4096, threads=4, n_batch=512, n_gpu_layers=0 (CPU)
                     self.current = Llama(
                         model_path=path,
                         chat_handler=self._vision_chat_handler,
                         n_ctx=VISION_N_CTX,
-                        n_threads=2,
+                        n_threads=threads,
                         n_threads_batch=threads_batch,
-                        n_batch=256,
+                        n_batch=512,
                         n_gpu_layers=0,
                         use_mmap=True,
                         use_mlock=False,
@@ -1011,9 +1027,15 @@ class DualModelManagerSafe:
         return await self.generate_nontech_v2(prompt, doc_text=doc_facts)
 
     def _warm_sync(self, want: str) -> bool:
-        """Execute 1-token warmup strictly under _thread_lock to prevent GGML_ASSERT on closed context."""
+        """Execute 1-token warmup strictly under _thread_lock; NEVER swap out loaded Vision."""
+        try:
+            from services.vision_engine_v5 import is_vision_loaded
+            if is_vision_loaded() or self.current_type == "vision":
+                return False
+        except Exception:
+            pass
         with self._thread_lock:
-            if self._swapping:
+            if self._swapping or self.current_type == "vision":
                 return False
             llm = self._load_sync(want)
             if llm is None or self._swapping:
@@ -1022,7 +1044,14 @@ class DualModelManagerSafe:
             return True
 
     async def warm(self, want: str = "coding") -> bool:
-        """Run a 1-token warmup inside gen_lock + _thread_lock; skip cleanly if busy/swapping."""
+        """Run a 1-token warmup inside gen_lock + _thread_lock; NEVER unload Vision for keepwarm."""
+        try:
+            from services.vision_engine_v5 import is_vision_loaded
+            if is_vision_loaded() or self.current_type == "vision":
+                logger.debug("[WarmupSafe] Vision is active in RAM; skipping keepwarm swap.")
+                return False
+        except Exception:
+            pass
         if self.is_busy:
             logger.debug("[WarmupSafe] Skipping warm tick: model is currently busy or swapping.")
             return False

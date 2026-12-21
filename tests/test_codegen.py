@@ -865,10 +865,10 @@ def test_image_video_and_lazy_moondream_vision():
     assert needs_vision_model("is design ko behtar kaise banaye?", facts_block) is True
     assert needs_vision_model("video me pehle kya aaya baad me kya aaya?", "[VIDEO FACTS]\naudio text: hello") is False
 
-    # 5. Qwen2-VL-2B config, single-slot swap (n_ctx=2048, max_tokens=256, temp=0.1, 300s idle unload)
-    assert "qwen2-vl-2b" in MODELS["vision"][1].lower()
+    # 5. Qwen2-VL-2B v5 config, single-slot swap (n_ctx=4096, threads=4, n_batch=512, MTMDChatHandler/Qwen25VL, 300s idle unload)
+    assert "qwen2-vl-2b-instruct-q6_k_l" in MODELS["vision"][1].lower()
     assert "mmproj-qwen2-vl-2b" in VISION_MMPROJ[1].lower()
-    assert VISION_N_CTX == 2048 and VISION_TIMEOUT_SEC == 120.0 and VISION_IDLE_UNLOAD_SEC == 300.0
+    assert VISION_N_CTX == 4096 and VISION_TIMEOUT_SEC == 120.0 and VISION_IDLE_UNLOAD_SEC == 300.0
 
     mgr = DualModelManagerSafe()
     vision_calls = []
@@ -901,8 +901,8 @@ def test_image_video_and_lazy_moondream_vision():
         assert "contrast" in v_ans
         # Fix 2: Vision stays warm in RAM during 300s window, unloads only after >=300s idle
         assert mgr.current_type == "vision"
-        assert vision_calls[0][0]["n_ctx"] == 2048
-        assert vision_calls[0][0]["n_threads"] == 2
+        assert vision_calls[0][0]["n_ctx"] == 4096
+        assert vision_calls[0][0]["n_threads"] == 4
         assert vision_calls[0][0]["n_gpu_layers"] == 0
         assert asyncio.run(mgr.unload_if_vision_idle()) is False
         mgr._last_vision_used_at = time.time() - 310.0
@@ -917,7 +917,7 @@ def test_image_video_and_lazy_moondream_vision():
         img_left.save(buf, format="PNG")
         ing_res = asyncio.run(ingest_image_bytes("dsa.png", buf.getvalue(), size_kb=5.0))
         ujson = ing_res["universal_json"]
-        assert ujson["file_type"] == "image" and ujson["schema_version"] == "v4"
+        assert ujson["file_type"] == "image" and ujson["schema_version"] == "v5"
         for req_k in ("schema_version", "meta", "type_style", "file_type", "subject_type", "summary", "persons", "objects", "colors", "text_present", "texts", "layout", "identity_guess", "missing_fields", "confidence", "source", "missing", "vision_model"):
             assert req_k in ujson
         assert "specific_db" not in ujson and "specific_cloud" not in ujson
@@ -1087,7 +1087,7 @@ def test_universal_vision_pipeline_and_fixes():
     )
 
     assert len(image_hash(b"test-bytes")) == 16
-    assert VISION_IDLE_TIMEOUT == 300.0 and VISION_MAX_TOKENS == 220 and VISION_TEMPERATURE == 0.0
+    assert VISION_IDLE_TIMEOUT == 300.0 and VISION_MAX_TOKENS == 640 and VISION_TEMPERATURE == 0.1
 
     # Classify types cleanly
     assert classify_image_type("Character hairstyle aur kapde batao", "boy blue") == "character"
@@ -1175,7 +1175,7 @@ def test_6_universal_image_fixes_v2():
     try:
         ing = asyncio.run(ui_mod.ingest_image_bytes("anime.jpg", anime_bytes, size_kb=12.0))
         uj = ing["universal_json"]
-        assert uj["schema_version"] == "v4"
+        assert uj["schema_version"] == "v5"
         assert uj["vision_model"] == "Qwen2-VL-2B"
         assert uj["subject_type"] == "character"
         assert uj["text_present"] is False and uj["texts"] == []
@@ -1189,9 +1189,9 @@ def test_6_universal_image_fixes_v2():
         assert needs_vision_model("is image me character kya pehna hai?", ing["extracted_text"]) is False
         assert needs_vision_model("is character ka naam aur series kya hai?", ing["extracted_text"]) is True
 
-        # Fix 5: Cache versioning invalidates old baseline or pre-v4 entries
+        # Fix 5: Cache versioning invalidates old baseline or pre-v5 entries
         assert is_stale_media_cache('{"vision_model": "baseline"}', "image") is True
-        assert is_stale_media_cache('{"schema_version": "v3", "vision_model": "Qwen2-VL-2B"}', "image") is True
+        assert is_stale_media_cache('{"schema_version": "v4", "vision_model": "Qwen2-VL-2B"}', "image") is True
         assert is_stale_media_cache("[IMAGE FACTS]\ntext: DSA", "image") is True
         assert is_stale_media_cache(ing["extracted_text"], "image") is False
     finally:
@@ -1235,9 +1235,8 @@ def test_depth_v3_dudo_manga_6_prompts():
     from services.vision_pipeline import is_clean_ocr_token, sanitize_vision_text, validate_depth_schema
 
     # 1. Decoding defaults & strict >2 char OCR gate ('vw' rejected)
-    assert VISION_CHAT_MAX_TOKENS == 120
-    assert VISION_TEMPERATURE == 0.0
-    assert VISION_REPEAT_PENALTY >= 1.15
+    assert VISION_CHAT_MAX_TOKENS == 384
+    assert VISION_TEMPERATURE == 0.1
     assert is_clean_ocr_token("vw", 88.0) is False
     assert is_clean_ocr_token("mu", 95.0) is False
     assert is_clean_ocr_token("DSA", 80.0) is True
@@ -1289,7 +1288,7 @@ def test_depth_v3_dudo_manga_6_prompts():
     try:
         res = asyncio.run(ui_mod.ingest_image_bytes("dudo.jpg", panel_bytes, size_kb=8.0))
         uj = res["universal_json"]
-        assert uj["schema_version"] == "v4" and uj["version"] == 1
+        assert uj["schema_version"] == "v5" and uj["version"] == 1
         assert uj["type_style"]["subject_type"] == "illustration"
         assert uj["type_style"]["is_colored"] is False
         assert uj["colors"] == ["black", "white"]
@@ -1409,6 +1408,84 @@ def test_universal_image_v4_all_types():
     assert "bubble_text" in second_pass_prompt(["bubble_text"], "Bubble me kya likha hai?")
 
 
+def test_vision_engine_v5_end_to_end():
+    """Verify vision_engine_v5: 896px token budget, analyze_image 3-pass + search verify, answer_followup, keepwarm vision lock."""
+    import asyncio
+    import json
+    import os
+    import tempfile
+    from PIL import Image, ImageDraw
+    import services.vision_engine_v5 as v5
+    from services.dual_model_manager_safe import DualModelManagerSafe
+
+    im = Image.new("RGB", (1221, 873), (18, 28, 48))
+    ImageDraw.Draw(im).rectangle((40, 40, 500, 380), fill=(40, 180, 95))
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tf:
+        im.save(tf.name, format="PNG")
+        tmp_path = tf.name
+
+    try:
+        # 1. Size / visual token budget keeps 1221x873 <= 896px and visual tokens <= 900
+        prep = v5.prepare_image(tmp_path, mode="direct", text_heavy=True)
+        assert max(prep["sent_size"]) <= 896
+        assert prep["visual_tokens"] <= 900
+        assert prep["stats"]["is_colored"] is True
+
+        # 2. Fake LLM testing 3-pass analyze_image (extract + direct + clues + search_fn + check_answer repair)
+        class FakeV5LLM:
+            def __init__(self):
+                self.calls = []
+            def create_chat_completion(self, messages, **kw):
+                user_c = messages[1]["content"]
+                txt = user_c[1]["text"] if isinstance(user_c, list) else str(user_c)
+                self.calls.append((txt, kw.get("temperature")))
+                if "Return ONLY valid JSON. First decide subject_type" in txt:
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "subject_type": "diagram",
+                        "summary": "Colored GitHub dashboard screenshot",
+                        "texts": ["Contributions: 315 - left (green)", "Contributions: 315", "Followers 120"],
+                        "type_specific": {"arrows": ["fake"], "ui_elements": ["Overview"]},
+                    })}}]}
+                if "Return ONLY JSON clues" in txt:
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "hair": "black bun", "outfit": "dark coat", "art_style": "manga",
+                        "possible_name": "Suguru Geto", "confidence": "medium",
+                    })}}]}
+                if "Image facts, sirf yahi sach hai" in txt:
+                    return {"choices": [{"message": {"content": "Screenshot me 315 contributions aur 120 followers dikh rahe hain."}}]}
+                # Direct call returns an invented number first so compose_answer fixes it cleanly
+                return {"choices": [{"message": {"content": "Total 999888 contributions hain."}}]}
+
+        fake_llm = FakeV5LLM()
+        res = v5.analyze_image(
+            tmp_path,
+            "Kitne contributions aur who character hai?",
+            ocr_text="Followers 120\nContributions: 315\nSearch\nProfile",
+            mode="depth",
+            search_fn=lambda q: "Suguru Geto is a character from Jujutsu Kaisen",
+            llm=fake_llm,
+        )
+        assert res["facts"]["subject_type"] == "screenshot"
+        assert "arrows" not in res["facts"]
+        assert len(res["facts_compact"]) <= 1600
+        assert res["identity"]["verified_by_search"] is True
+        assert res["route"] == "vision"
+
+        # 3. Follow-up uses saved facts first, then falls back to image only if missing
+        fu = v5.answer_followup(tmp_path, "Followers kitne hain?", res["facts"], llm=fake_llm)
+        assert "120" in fu["answer"] and fu["route"] == "vision"
+
+        # 4. Keepwarm NEVER swaps out active loaded Vision!
+        v5._LLM = fake_llm
+        mgr = DualModelManagerSafe()
+        assert v5.is_vision_loaded() is True
+        assert asyncio.run(mgr.warm("coding")) is False
+    finally:
+        v5._LLM = None
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -1439,4 +1516,5 @@ if __name__ == '__main__':
     test_6_universal_image_fixes_v2()
     test_depth_v3_dudo_manga_6_prompts()
     test_universal_image_v4_all_types()
+    test_vision_engine_v5_end_to_end()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")
