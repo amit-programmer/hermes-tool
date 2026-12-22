@@ -59,8 +59,8 @@ from services.universal_code_templates import get_template
 
 NONTECH_MAX_TOKENS = 300
 CODING_MAX_TOKENS = 800
-VISION_CHAT_MAX_TOKENS = 384
-VISION_MAX_TOKENS = 640
+VISION_CHAT_MAX_TOKENS = 256
+VISION_MAX_TOKENS = 512
 VISION_N_CTX = int(os.getenv("VISION_N_CTX", "4096"))
 VISION_TEMPERATURE = 0.1
 VISION_REPEAT_PENALTY = 1.0
@@ -92,7 +92,7 @@ MODELS = {
 
 VISION_MMPROJ = (
     os.getenv("QWEN2VL_MMPROJ_REPO", "bartowski/Qwen2-VL-2B-Instruct-GGUF"),
-    os.path.basename(os.getenv("VISION_MMPROJ_PATH", os.getenv("QWEN2VL_MMPROJ_FILE", "mmproj-Qwen2-VL-2B-Instruct-Q8_0.gguf"))),
+    os.path.basename(os.getenv("VISION_MMPROJ_PATH", os.getenv("QWEN2VL_MMPROJ_FILE", "mmproj-Qwen2-VL-2B-Instruct-f16.gguf"))),
 )
 
 
@@ -400,13 +400,7 @@ class DualModelManagerSafe:
 
     def _get_vision_mmproj_path(self) -> str:
         repo, fname = VISION_MMPROJ
-        try:
-            return self._download_hf_file(repo, fname)
-        except Exception:
-            if fname != "mmproj-Qwen2-VL-2B-Instruct-f16.gguf":
-                logger.warning(f"mmproj '{fname}' not found in {repo}; falling back to mmproj-Qwen2-VL-2B-Instruct-f16.gguf")
-                return self._download_hf_file(repo, "mmproj-Qwen2-VL-2B-Instruct-f16.gguf")
-            raise
+        return self._download_hf_file(repo, fname)
 
     def _unload_current_sync(self) -> None:
         """Close C++ handles under _thread_lock before dropping references to prevent GGML_ASSERT."""
@@ -452,7 +446,7 @@ class DualModelManagerSafe:
                 path = self._get_path(want_norm)
                 from llama_cpp import Llama
 
-                threads = int(os.getenv("VISION_THREADS" if want_norm == "vision" else "CPU_THREADS", "4" if want_norm == "vision" else "2"))
+                threads = int(os.getenv("VISION_THREADS" if want_norm == "vision" else "CPU_THREADS", "2"))
                 threads_batch = int(os.getenv("CPU_THREADS_BATCH", "4"))
                 if want_norm == "vision":
                     import importlib
@@ -471,19 +465,25 @@ class DualModelManagerSafe:
                         self._vision_chat_handler = handler_cls(clip_model_path=mmproj_path, verbose=False)
                     except TypeError:
                         self._vision_chat_handler = handler_cls(clip_model_path=mmproj_path)
-                    # Vision Engine v5 limits: n_ctx=4096, threads=4, n_batch=512, n_gpu_layers=0 (CPU)
-                    self.current = Llama(
+                    # CPU Basic 2 vCPU optimal limits: n_ctx=4096, n_threads=2, n_batch=1024, flash_attn=True
+                    v_kw = dict(
                         model_path=path,
                         chat_handler=self._vision_chat_handler,
                         n_ctx=VISION_N_CTX,
                         n_threads=threads,
                         n_threads_batch=threads_batch,
-                        n_batch=512,
+                        n_batch=1024,
                         n_gpu_layers=0,
+                        flash_attn=True,
                         use_mmap=True,
                         use_mlock=False,
                         verbose=False,
                     )
+                    try:
+                        self.current = Llama(**v_kw)
+                    except TypeError:
+                        v_kw.pop("flash_attn", None)
+                        self.current = Llama(**v_kw)
                     self._last_vision_used_at = time.time()
                 else:
                     self.current = Llama(

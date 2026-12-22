@@ -41,6 +41,7 @@ from services.vision_engine_v5 import (
     analyze_image as v5_analyze_image,
     prepare_image as v5_prepare_image,
 )
+from services.patches_v6 import ocr_once
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.vision_pipeline import (
     classify_image_type,
@@ -293,7 +294,7 @@ def _normalize_objects(raw_objs: List[Any], has_bubble: bool = False, extra_shap
 
 
 async def ingest_image_bytes(
-    filename: str, file_bytes: bytes, size_kb: float = 0.0
+    filename: str, file_bytes: bytes, size_kb: float = 0.0, defer_vl: bool = False
 ) -> Dict[str, Any]:
     """
     Universal Image Deep Ingest (3-Pass 10-Section Depth Pipeline + Validation Gate):
@@ -325,23 +326,30 @@ async def ingest_image_bytes(
         except Exception:
             saved_img_path = ""
 
-    # Pass 1: Code-only pixel truth + token-budget resize (<=896px, <=900 visual tokens)
-    stats = pixel_stats(pil_orig)
-    text_heavy_hint = guess_type_hint("", stats) in ("screenshot", "document", "table", "code_screenshot")
+    # Pass 1: Code-only pixel truth + token-budget resize (<=736 screenshot / <=512 normal)
+    stats = dict(pixel_stats(pil_orig))
+    prelim_hint = guess_type_hint("", stats)
+    text_heavy_hint = prelim_hint in ("screenshot", "document", "table", "code_screenshot") or float(stats.get("edge_density", 0)) > 0.08
     prep = v5_prepare_image(saved_img_path or pil_orig, mode="direct", text_heavy=text_heavy_hint)
+    stats = dict(prep.get("stats") or stats)
     capped = _cap_image_size(pil_orig, stats.get("send_width", 896))
     face_info = detect_faces_and_style(capped)
     is_colored = stats["is_colored"] if stats.get("is_colored") is not None else (not bool(face_info["is_monochrome"]))
     is_monochrome = not is_colored
     has_face = bool(face_info["has_face"])
 
-    ocr_str, ocr_words = ocr_image(pil_orig, min_conf=55.0)
-    base_facts = analyze_image_pil_and_bgr(capped)
+    # P0: Never run OCR twice or unconditionally on photos/anime/logos; use hash-cached ocr_once + dark-only invert
+    ocr_words: List[str] = []
+    def _run_ocr_view(invert_flag: bool, psm_val: int) -> str:
+        s_txt, s_words = ocr_image(pil_orig, min_conf=55.0, invert=invert_flag, psm=psm_val)
+        if s_words:
+            ocr_words.extend(w for w in s_words if w not in ocr_words)
+        return s_txt
+
+    ocr_str = ocr_once(img_h, _run_ocr_view, stats, hint="screenshot" if text_heavy_hint else prelim_hint)
+    base_facts = analyze_image_pil_and_bgr(capped, run_ocr=False)
     fj = base_facts.get("facts_json") or {}
-    base_ocr = base_facts.get("text", "")
-    if sum(1 for c in base_ocr if c.isalnum()) <= 2:
-        base_ocr = ""
-    combined_ocr = ocr_str or base_ocr
+    combined_ocr = ocr_str
     chunk_summary = summarize_text_heavy_ocr(combined_ocr) if len(combined_ocr) > 1500 else ""
 
     vl_thumb_uri = prep["data_uri"] or make_media_thumbnail_b64(capped, max_dim=896)
@@ -355,45 +363,46 @@ async def ingest_image_bytes(
     vision_ok = False
     vision_res: Dict[str, Any] = {"ok": False, "timed_out": False, "text": ""}
 
-    # Respect mocked safe_dual_manager.ingest_vision_once in tests; use real v5 engine when native
+    # Respect mocked safe_dual_manager.ingest_vision_once in tests; defer slow VL on HTTP upload so first chat streams instantly like Gemini
     is_default_mgr_method = getattr(safe_dual_manager.ingest_vision_once, "__qualname__", "") == "DualModelManagerSafe.ingest_vision_once"
-    if is_default_mgr_method and saved_img_path:
-        try:
-            def _v5_search(q: str) -> str:
-                try:
-                    from services.web_both import search_both
-                    return str((search_both(q) or {}).get("answer") or "")
-                except Exception:
-                    return ""
+    if not defer_vl:
+        if is_default_mgr_method and saved_img_path:
+            try:
+                def _v5_search(q: str) -> str:
+                    try:
+                        from services.web_both import search_both
+                        return str((search_both(q) or {}).get("answer") or "")
+                    except Exception:
+                        return ""
 
-            v5_res = await _asyncio.to_thread(
-                v5_analyze_image,
-                saved_img_path,
-                "Identify subject_type, visible elements, text, and colors.",
-                chunk_summary or combined_ocr,
-                "depth",
-                _v5_search,
+                v5_res = await _asyncio.to_thread(
+                    v5_analyze_image,
+                    saved_img_path,
+                    "Identify subject_type, visible elements, text, and colors.",
+                    chunk_summary or combined_ocr,
+                    "depth",
+                    _v5_search,
+                )
+                if isinstance(v5_res, dict) and v5_res.get("facts"):
+                    vjson = v5_res["facts"]
+                    raw_vision_text = v5_res.get("answer") or v5_res.get("facts_compact") or ""
+                    vision_ok = True
+            except Exception:
+                raw_vision_text = ""
+                vjson = None
+                vision_ok = False
+
+        if not vision_ok:
+            vision_res = await safe_dual_manager.ingest_vision_once(
+                [vl_thumb_uri],
+                vl_prompt,
+                max_tokens=VISION_MAX_TOKENS,
+                timeout_sec=VISION_INGEST_TIMEOUT_SEC,
+                temperature=0.0,
             )
-            if isinstance(v5_res, dict) and v5_res.get("facts"):
-                vjson = v5_res["facts"]
-                raw_vision_text = v5_res.get("answer") or v5_res.get("facts_compact") or ""
-                vision_ok = True
-        except Exception as v5_err:
-            raw_vision_text = ""
-            vjson = None
-            vision_ok = False
-
-    if not vision_ok:
-        vision_res = await safe_dual_manager.ingest_vision_once(
-            [vl_thumb_uri],
-            vl_prompt,
-            max_tokens=VISION_MAX_TOKENS,
-            timeout_sec=VISION_INGEST_TIMEOUT_SEC,
-            temperature=0.0,
-        )
-        raw_vision_text = sanitize_vision_text(validate_vision_output(vision_res.get("text", ""), ocr_words)) if vision_res.get("ok") else ""
-        vjson = parse_json_safe(raw_vision_text) or None
-        vision_ok = bool(vision_res.get("ok") and raw_vision_text)
+            raw_vision_text = sanitize_vision_text(validate_vision_output(vision_res.get("text", ""), ocr_words)) if vision_res.get("ok") else ""
+            vjson = parse_json_safe(raw_vision_text) or None
+            vision_ok = bool(vision_res.get("ok") and raw_vision_text)
 
     if vision_ok:
         v_ts = (vjson or {}).get("type_style") if isinstance((vjson or {}).get("type_style"), dict) else {}
@@ -607,7 +616,8 @@ async def ingest_image_bytes(
         "face_boxes": face_info["face_boxes"],
         "bubble_box": face_info["bubble_box"],
         "field_meta": field_meta,
-        "vision_model": "Qwen2-VL-2B" if vision_ok else "baseline",
+        "extract_pending": bool(defer_vl and not vision_ok),
+        "vision_model": "Qwen2-VL-2B" if (vision_ok or defer_vl) else "baseline",
     }
     if chunk_summary:
         universal_json["chunk_summary"] = chunk_summary

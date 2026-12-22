@@ -200,10 +200,24 @@ from services.universal_ingest import (
     re_extract_only,
 )
 from services.vision_engine_v5 import (
+    analyze_image as v5_analyze_image,
     answer_followup as v5_answer_followup,
     compress_facts as v5_compress_facts,
+    extract_facts_background as v5_extract_bg,
     is_vision_loaded,
+    parse_json_safe as v5_parse_json_safe,
+    pixel_stats as v5_pixel_stats,
+    prepare_image as v5_prepare_image,
     route_decision as v5_route_decision,
+    stream_direct_answer as v5_stream_direct,
+    stream_extract_facts as v5_stream_extract_facts,
+    validate_and_fix as v5_validate_and_fix,
+)
+from services.patches_v6 import (
+    BgExtractManager,
+    answer_needs_recheck as v6_answer_needs_recheck,
+    cache_key as v6_cache_key,
+    route_message as v6_route_message,
 )
 from services.vision_pipeline import check_image_mismatch, classify_image_type, sanitize_vision_text
 from services.web_both import (
@@ -613,16 +627,67 @@ async def warmup_post(request: Request):
 # --- Unified Chat Pipeline (In-Flight Promise, DiskCache, Hysteresis Routing) ---
 
 _inflight: Dict[str, asyncio.Future] = {}
+_bg_extract_managers: Dict[str, BgExtractManager] = {}
+
+
+def _cancel_bg_extract_for_session(session_id: Optional[str]) -> None:
+    """Cancel any active streaming background extraction when a live user request arrives."""
+    mgr = _bg_extract_managers.get(session_id or "default")
+    if mgr is not None:
+        mgr.cancel_for_live_user()
+
+
+def _schedule_v5_bg_extract(img_s: str, base_fj: dict, sess_id: Optional[str]) -> None:
+    """P0: Stream-cancelable background extract with 3s debounce (resume = restart on idle)."""
+    key = sess_id or "default"
+    old_mgr = _bg_extract_managers.get(key)
+    if old_mgr is not None:
+        old_mgr.cancel_for_live_user()
+
+    def _stream_fn():
+        return v5_stream_extract_facts(img_s, "")
+
+    def _save_fn(full_text: str):
+        parsed = v5_parse_json_safe(full_text)
+        if not parsed:
+            return
+        try:
+            prep = v5_prepare_image(img_s, mode="direct")
+            fixed = v5_validate_and_fix(parsed, "", prep.get("stats") or {})
+        except Exception:
+            fixed = parsed
+        merged_u = dict(base_fj or {})
+        merged_u.update(fixed)
+        merged_u["extract_pending"] = False
+        merged_u["compressed_facts"] = v5_compress_facts(merged_u, max_chars=1600)
+        from services.universal_ingest import render_image_facts_header, render_universal_media_doc
+        upd_doc = render_universal_media_doc(
+            merged_u,
+            render_image_facts_header(merged_u, filename=str((merged_u.get("meta") or {}).get("filename") or "image")),
+        )
+        if sess_id:
+            su = session_memory_store.get_or_create(sess_id)
+            su.pin_document(filename="image_v5", extracted_text=upd_doc, summary=str(merged_u.get("summary") or "")[:200], size_kb=0.0)
+        ih = str(merged_u.get("image_hash") or "")
+        if ih:
+            neon_save_doc(sess_id or "default", ih, "image_v5", upd_doc, "image")
+
+    mgr = BgExtractManager(stream_extract_fn=_stream_fn, save_fn=_save_fn, debounce_s=3.0)
+    _bg_extract_managers[key] = mgr
+    mgr.schedule()
 
 async def generate_on_zerogpu(prompt_text: str, max_tokens: int = 500) -> str:
     """Async wrapper executing ZeroGPU heavy generation."""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, generate_on_gpu_heavy, prompt_text, max_tokens)
 
-def _resolve_chat_intent(msg: str, cache_cat: str) -> str:
-    """Use v5 route_decision: lock image Q&A to vision; only enter coding on explicit code requests."""
-    if cache_cat in ("image", "video"):
-        if v5_route_decision(True, msg) == "vision_then_coding" or is_image_code_build_request(msg):
+def _resolve_chat_intent(msg: str, cache_cat: str, facts: Optional[dict] = None) -> str:
+    """Use v6 route_message: small UI code stays in Vision; only big apps/APIs swap to Granite coding."""
+    if cache_cat == "image":
+        r = v6_route_message(msg, has_image=True, facts=facts)
+        return "coding" if r == "coding_big" else "nontech"
+    if cache_cat == "video":
+        if is_image_code_build_request(msg):
             return "coding"
         return "nontech"
     return "coding" if is_coding(msg) else "nontech"
@@ -653,9 +718,22 @@ async def handle_chat(
         return ""
 
     t_chat_start = time.time()
+    _cancel_bg_extract_for_session(session_id)
     msg, inline_doc = split_attached_message(raw_msg)
     if not msg:
         msg = raw_msg
+
+    # P3: Multi-image comparison uses SessionImages (last 2 images, facts_compact only)
+    p_cmp = msg.lower()
+    if session_id and any(k in p_cmp for k in ("compare", "dono image", "donon", "difference", "fark", "both image", "pehle wali image")):
+        sess_cmp = session_memory_store.get_session(session_id)
+        if sess_cmp and sess_cmp.images.items:
+            cmp_prompt = sess_cmp.images.comparison_prompt(msg)
+            if cmp_prompt is None:
+                return "Abhi session me sirf 1 image hai. Dono ko compare karne ke liye dusri image bhi upload karo."
+            return await safe_dual_manager.generate_nontech_v2(
+                cmp_prompt, max_tokens=300, history=[], history_text="", doc_text="", allow_continue=False
+            )
 
     # Resolve doc_text + doc_hash + category (chat/doc/image/video) BEFORE routing; media NEVER mixes old PDFs
     doc_text, doc_hash, cache_cat = get_doc_context_typed(
@@ -663,9 +741,14 @@ async def handle_chat(
     )
     has_doc = bool(doc_text)
     is_media_ctx = cache_cat in ("image", "video")
+    facts_json_early = extract_facts_json_from_doc(doc_text) if has_doc else None
+    v6_route = v6_route_message(msg, has_image=(cache_cat == "image"), facts=facts_json_early) if cache_cat == "image" else ""
+    # P2: Unrelated chat after image upload stays pure nontech with NO image context injected
+    if cache_cat == "image" and v6_route == "nontech" and not is_image_json_request(msg, doc_text):
+        doc_text, doc_hash, cache_cat, has_doc, is_media_ctx = "", "", "chat", False, False
     # Fix 2: Check image BEFORE text checks; route='vision' when image active
     route = "vision" if cache_cat == "image" else identify_message(msg, has_doc=has_doc)
-    want = _resolve_chat_intent(msg, cache_cat)
+    want = _resolve_chat_intent(msg, cache_cat, facts=facts_json_early)
     skip_greeting = (want == "coding") or has_doc
 
     # 1. Fast-Path: Greeting (<1ms, intro only on first turn of a session; NEVER when coding or doc active)
@@ -750,11 +833,10 @@ async def handle_chat(
         gen_doc_base = f"{gen_doc_base}\n\n{g_block}".strip() if gen_doc_base else g_block
 
     live_web = (want == "nontech") and (not has_doc) and needs_fresh_web(msg)
-    effective_max = 800 if want == "coding" else (180 if cache_cat == "image" else 300)
+    effective_max = 800 if want == "coding" else (256 if cache_cat == "image" else 300)
     if cache_cat == "image" and (doc_hash or (facts_json or {}).get("image_hash")):
-        q_hash = hashlib.sha256(msg.strip().encode("utf-8")).hexdigest()[:16]
         scoped_img_h = (facts_json or {}).get("image_hash") or doc_hash
-        scoped_msg = f"{scoped_img_h}:{classify_question_type(msg)}:{q_hash}"
+        scoped_msg = v6_cache_key(scoped_img_h, msg, mode=v6_route or "direct")
     else:
         scoped_msg = get_cache_key(
             want, msg, effective_max, doc_hash=doc_hash, category=cache_cat
@@ -899,18 +981,27 @@ async def handle_chat(
                                             return str((search_both(q) or {}).get("answer") or "")
                                         except Exception:
                                             return ""
-                                    v5_out = await asyncio.to_thread(
-                                        v5_answer_followup,
-                                        img_src,
-                                        gen_msg,
-                                        facts_json,
-                                        "",
-                                        _v5_chat_search,
+                                    v5_fn = v5_analyze_image if (facts_json.get("extract_pending") or v6_route in ("vision_crop", "vision_small_code", "vision_direct")) else v5_answer_followup
+                                    v5_args = (
+                                        (img_src, gen_msg, "", "fast" if v6_route in ("vision_crop", "vision_small_code") else "depth", _v5_chat_search)
+                                        if v5_fn is v5_analyze_image
+                                        else (img_src, gen_msg, facts_json, "", _v5_chat_search)
                                     )
+                                    v5_out = await asyncio.to_thread(v5_fn, *v5_args)
                                     if isinstance(v5_out, dict) and v5_out.get("answer"):
                                         ans = v5_out["answer"]
                                         used_vision_model = True
                                         v5_tried = True
+                                        if v5_route == "compose_facts" and v6_answer_needs_recheck(ans, facts_json):
+                                            recheck_out = await asyncio.to_thread(v5_analyze_image, img_src, gen_msg, "", "fast", _v5_chat_search)
+                                            if isinstance(recheck_out, dict) and recheck_out.get("answer"):
+                                                ans = recheck_out["answer"]
+                                        if v5_out.get("facts") and facts_json.get("extract_pending"):
+                                            merged_v5 = dict(facts_json)
+                                            merged_v5.update(v5_out["facts"])
+                                            merged_v5["extract_pending"] = False
+                                            merged_v5["compressed_facts"] = v5_out.get("facts_compact") or ""
+                                            facts_json = merged_v5
                                 except Exception as v5_chat_err:
                                     logger.debug(f"[VisionV5] Fallback to compact-facts Q&A ({v5_chat_err})")
                             if not v5_tried:
@@ -1092,6 +1183,7 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
     if not last_user_msg:
         last_user_msg = "Hello"
 
+    _cancel_bg_extract_for_session(req.session_id)
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     created_ts = int(time.time())
     target_model = req.model or MODEL_ID
@@ -1111,7 +1203,12 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
     )
     has_doc = bool(doc_text)
 
-    want_peek = _resolve_chat_intent(clean_last_msg, cache_cat)
+    facts_peek_stream = extract_facts_json_from_doc(doc_text) if has_doc else None
+    v6_route_peek = v6_route_message(clean_last_msg, has_image=(cache_cat == "image"), facts=facts_peek_stream) if cache_cat == "image" else ""
+    if cache_cat == "image" and v6_route_peek == "nontech" and not is_image_json_request(clean_last_msg, doc_text):
+        doc_text, doc_hash, cache_cat, has_doc = "", "", "chat", False
+
+    want_peek = _resolve_chat_intent(clean_last_msg, cache_cat, facts=facts_peek_stream)
     live_peek = (want_peek == "nontech") and (not has_doc) and needs_fresh_web(clean_last_msg)
     hist_list = format_history_for_route(
         [{"role": m.role, "content": m.content.strip().split("\nSources")[0].strip()} for m in req.messages[:-1] if m.content],
@@ -1129,14 +1226,57 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
     )
     is_retry = bool(req.retry) or bool(reason_req)
     if req.stream:
+        facts_json_peek = extract_facts_json_from_doc(doc_text) if has_doc else None
+        img_src_peek = ""
+        if cache_cat == "image" and isinstance(facts_json_peek, dict):
+            _ip = str(facts_json_peek.get("image_path") or "")
+            img_src_peek = _ip if (_ip and os.path.exists(_ip)) else get_session_media_thumb(req.session_id, doc_hash=doc_hash)
+        can_stream_v5_vision = bool(
+            cache_cat == "image"
+            and want_peek != "coding"
+            and img_src_peek
+            and isinstance(facts_json_peek, dict)
+            and facts_json_peek.get("schema_version") == "v5"
+            and (facts_json_peek.get("extract_pending") or needs_vision_model(clean_last_msg, doc_text))
+            and not is_image_json_request(clean_last_msg, doc_text)
+            and not check_missing_fact_question(clean_last_msg, facts_json_peek, doc_text)
+            and getattr(safe_dual_manager.ingest_vision_once, "__qualname__", "") == "DualModelManagerSafe.ingest_vision_once"
+        )
         route_peek = identify_message(clean_last_msg, has_doc=has_doc)
         is_fast_path = (
             (route_peek in ("greeting", "identity") and want_peek != "coding" and not has_doc and not reason_req)
             or (is_cache_enabled() and not is_retry and not live_peek and not has_doc and not reason_req and cache_manager.has(scoped_peek))
             or (want_peek == "coding" and is_big_code_request(clean_last_msg))
             or live_peek
-            or has_doc
+            or (has_doc and not can_stream_v5_vision)
         )
+
+        async def _bg_v5_extract_and_save(img_s: str, base_fj: dict, sess_id: Optional[str]):
+            try:
+                def _bg_s(q: str) -> str:
+                    try:
+                        return str((search_both(q) or {}).get("answer") or "")
+                    except Exception:
+                        return ""
+                ex_res = await asyncio.to_thread(v5_extract_bg, img_s, "", _bg_s)
+                if isinstance(ex_res, dict) and ex_res.get("facts"):
+                    merged_u = dict(base_fj or {})
+                    merged_u.update(ex_res["facts"])
+                    merged_u["extract_pending"] = False
+                    merged_u["compressed_facts"] = ex_res.get("facts_compact") or ""
+                    from services.universal_ingest import render_image_facts_header, render_universal_media_doc
+                    upd_doc = render_universal_media_doc(
+                        merged_u,
+                        render_image_facts_header(merged_u, filename=str((merged_u.get("meta") or {}).get("filename") or "image")),
+                    )
+                    if sess_id:
+                        su = session_memory_store.get_or_create(sess_id)
+                        su.pin_document(filename="image_v5", extracted_text=upd_doc, summary=str(merged_u.get("summary") or "")[:200], size_kb=0.0)
+                    ih = str(merged_u.get("image_hash") or "")
+                    if ih:
+                        await asyncio.to_thread(neon_save_doc, sess_id or "default", ih, "image_v5", upd_doc, "image")
+            except Exception as bg_e:
+                logger.debug(f"[VisionV5 BG Extract] {bg_e}")
 
         async def event_generator():
             try:
@@ -1153,7 +1293,75 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
                 }
                 yield f"data: {json.dumps(initial_chunk)}\n\n"
 
-                if is_fast_path:
+                if can_stream_v5_vision:
+                    v5_stream_ok = False
+                    acc_v5 = []
+                    try:
+                        loop = asyncio.get_running_loop()
+                        q_tok: asyncio.Queue = asyncio.Queue()
+
+                        def _producer():
+                            try:
+                                for d_tok in v5_stream_direct(img_src_peek, clean_last_msg):
+                                    loop.call_soon_threadsafe(q_tok.put_nowait, ("tok", d_tok))
+                            except Exception as pr_err:
+                                loop.call_soon_threadsafe(q_tok.put_nowait, ("err", pr_err))
+                            finally:
+                                loop.call_soon_threadsafe(q_tok.put_nowait, ("done", None))
+
+                        asyncio.create_task(asyncio.to_thread(_producer))
+                        while True:
+                            kind, payload = await q_tok.get()
+                            if kind == "err":
+                                raise payload
+                            if kind == "done":
+                                break
+                            if payload:
+                                acc_v5.append(payload)
+                                v5_stream_ok = True
+                                chunk = {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": target_model,
+                                    "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
+                                }
+                                yield f"data: {json.dumps(chunk)}\n\n"
+                        if v5_stream_ok:
+                            full_v5_ans = "".join(acc_v5).strip()
+                            if session and full_v5_ans:
+                                session.add_message("assistant", full_v5_ans)
+                            _schedule_v5_bg_extract(img_src_peek, facts_json_peek, req.session_id)
+                    except Exception as vs_err:
+                        logger.debug(f"[VisionV5 StreamFallback] {vs_err}")
+                        v5_stream_ok = False
+
+                    if not v5_stream_ok:
+                        ans = await handle_chat(
+                            last_user_msg,
+                            max_tokens=eff_max,
+                            history_text=history_text,
+                            doc_text=doc_text,
+                            history_list=hist_list,
+                            retry=is_retry,
+                            session_id=req.session_id,
+                            feedback_reason=reason_req,
+                            previous_response=req.previous_response,
+                        )
+                        if session and ans:
+                            session.add_message("assistant", ans.split("\nSources")[0].strip())
+                        words = ans.split(" ")
+                        for i, word in enumerate(words):
+                            chunk = {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": target_model,
+                                "choices": [{"index": 0, "delta": {"content": (word + (" " if i < len(words) - 1 else ""))}, "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(chunk)}\n\n"
+                            await asyncio.sleep(0.005)
+                elif is_fast_path:
                     ans = await handle_chat(
                         last_user_msg,
                         max_tokens=eff_max,
@@ -2426,7 +2634,7 @@ def extract_content_from_file(filename: str, file_bytes: bytes) -> dict:
         result["summary"] = f"File error: {str(e)}"
         return result
 
-async def extract_content_from_file_async(filename: str, file_bytes: bytes) -> dict:
+async def extract_content_from_file_async(filename: str, file_bytes: bytes, defer_vl: bool = False) -> dict:
     """
     Async Deep Ingest wrapper:
     - Images -> <=1024px + Qwen2-VL-2B single-slot deep ingest (unloads immediately) + 4-layer baseline
@@ -2448,7 +2656,7 @@ async def extract_content_from_file_async(filename: str, file_bytes: bytes) -> d
     }
     try:
         if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico"):
-            ing = await ingest_image_bytes(filename, file_bytes, size_kb=size_kb)
+            ing = await ingest_image_bytes(filename, file_bytes, size_kb=size_kb, defer_vl=defer_vl)
             base.update(ing)
             return base
         if ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
@@ -2557,8 +2765,8 @@ async def extract_file_endpoint(
                 return JSONResponse(status_code=200, content=neon_res)
             logger.info(f"[CacheVersioning] Ignoring stale/baseline Neon entry for '{filename}' ({content_hash}); auto re-ingesting...")
 
-        # 4. STEP 3: Universal Deep Ingest (single-slot Qwen2-VL-2B + Whisper-Tiny + 4-layer baseline)
-        res = await extract_content_from_file_async(filename, content_bytes)
+        # 4. STEP 3: Universal Deep Ingest (defer blocking VL on HTTP upload so first prompt streams immediately like Gemini)
+        res = await extract_content_from_file_async(filename, content_bytes, defer_vl=True)
 
         # Pin extracted Universal JSON / document to session STM & Neon docs table
         if session_id and res.get("success", True):
@@ -4850,7 +5058,8 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
             ]);
             if (extRes.ok) {
               const fileData = await extRes.json();
-              injectedUserContent = `[ATTACHED FILE: ${fileData.filename} (${fileData.summary})]\n--- BEGIN FILE CONTENT ---\n${fileData.extracted_text}\n--- END FILE CONTENT ---\n\nUser Question:\n${userDisplayPrompt}`;
+              window._lastUploadedDocId = fileData.doc_id || null;
+              injectedUserContent = userDisplayPrompt;
             }
           } catch (extErr) {
             console.warn("File extraction fallback:", extErr);
@@ -4877,6 +5086,7 @@ HTML_PLAYGROUND = """<!DOCTYPE html>
         const payload = {
           model: "Qwen/Qwen2.5-Coder-3B-Instruct",
           session_id: currentSessionId,
+          file_id: window._lastUploadedDocId || null,
           messages: apiMessages,
           temperature: 0.7,
           max_tokens: 300,

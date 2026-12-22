@@ -52,13 +52,13 @@ TYPE_SPECIFIC = {
     "product": ["product_name", "price", "features", "brand"],
     "other": ["objects", "persons"],
 }
-# Har kaam ki alag setting. Ek setting sab pe = invent ya tuta JSON.
+# Har kaam ki alag setting. 2 vCPU speed + accuracy balance.
 SAMPLING = {
-    "direct":   dict(temperature=0.1, top_p=0.9, repeat_penalty=1.0, max_tokens=384),
-    "describe": dict(temperature=0.3, top_p=0.9, repeat_penalty=1.0, max_tokens=512),
-    "extract":  dict(temperature=0.0, top_p=0.9, repeat_penalty=1.0, max_tokens=640),
-    "clues":    dict(temperature=0.1, top_p=0.9, repeat_penalty=1.0, max_tokens=320),
-    "compose":  dict(temperature=0.1, top_p=0.9, repeat_penalty=1.0, max_tokens=384),
+    "direct":   dict(temperature=0.1, top_p=0.9, repeat_penalty=1.0, max_tokens=256),
+    "describe": dict(temperature=0.3, top_p=0.9, repeat_penalty=1.0, max_tokens=384),
+    "extract":  dict(temperature=0.0, top_p=0.9, repeat_penalty=1.0, max_tokens=512),
+    "clues":    dict(temperature=0.1, top_p=0.9, repeat_penalty=1.0, max_tokens=256),
+    "compose":  dict(temperature=0.1, top_p=0.9, repeat_penalty=1.0, max_tokens=256),
 }
 CODE_GEN_WORDS = [
     "code likho", "code banao", "function banao", "implement karo",
@@ -93,37 +93,24 @@ def unload_model() -> None:
         _LLM = None
 
 
-def _resolve_model_file(path_or_name: str, fallback_name: str = "") -> str:
-    """Resolve local path, MODEL_DIR cache, or download from HF repo (with mmproj fallback)."""
+def _resolve_model_file(path_or_name: str) -> str:
+    """Resolve ONLY exact pinned file path or cache inside _MODEL_DIR (no guesswork/404 list)."""
     if os.path.exists(path_or_name):
         return path_or_name
     base = os.path.basename(path_or_name)
     in_dir = os.path.join(_MODEL_DIR, base)
     if os.path.exists(in_dir):
         return in_dir
-    if fallback_name:
-        fb_in_dir = os.path.join(_MODEL_DIR, os.path.basename(fallback_name))
-        if os.path.exists(fb_in_dir):
-            return fb_in_dir
     try:
         from huggingface_hub import hf_hub_download
 
         os.makedirs(_MODEL_DIR, exist_ok=True)
-        try:
-            hf_hub_download(repo_id=_VISION_REPO, filename=base, local_dir=_MODEL_DIR)
-            if os.path.exists(in_dir):
-                return in_dir
-        except Exception:
-            if fallback_name:
-                fb_base = os.path.basename(fallback_name)
-                hf_hub_download(repo_id=_VISION_REPO, filename=fb_base, local_dir=_MODEL_DIR)
-                fb_path = os.path.join(_MODEL_DIR, fb_base)
-                if os.path.exists(fb_path):
-                    return fb_path
-            raise
+        hf_hub_download(repo_id=_VISION_REPO, filename=base, local_dir=_MODEL_DIR)
+        if os.path.exists(in_dir):
+            return in_dir
     except Exception as exc:
-        raise FileNotFoundError("Vision file nahi mili: " + path_or_name) from exc
-    raise FileNotFoundError("Vision file nahi mili: " + path_or_name)
+        raise FileNotFoundError("Pinned vision file nahi mili, env check karo: " + path_or_name) from exc
+    raise FileNotFoundError("Pinned vision file nahi mili, env check karo: " + path_or_name)
 
 
 # ---------- Model setup ----------
@@ -145,9 +132,9 @@ def load_model():
             pass
 
         model_req = os.getenv("VISION_MODEL_PATH", "Qwen2-VL-2B-Instruct-Q6_K_L.gguf")
-        mmproj_req = os.getenv("VISION_MMPROJ_PATH", "mmproj-Qwen2-VL-2B-Instruct-Q8_0.gguf")
+        mmproj_req = os.getenv("VISION_MMPROJ_PATH", "mmproj-Qwen2-VL-2B-Instruct-f16.gguf")
         model = _resolve_model_file(model_req)
-        mmproj = _resolve_model_file(mmproj_req, fallback_name="mmproj-Qwen2-VL-2B-Instruct-f16.gguf")
+        mmproj = _resolve_model_file(mmproj_req)
 
         from llama_cpp import Llama
 
@@ -167,15 +154,22 @@ def load_model():
         except TypeError:
             handler = handler_cls(mmproj_path=mmproj, verbose=False)
 
-        _LLM = Llama(
+        llama_kwargs = dict(
             model_path=model,
             chat_handler=handler,
             n_ctx=int(os.getenv("VISION_N_CTX", "4096")),
-            n_threads=int(os.getenv("VISION_THREADS", "4")),
-            n_batch=512,
-            flash_attn=False,
+            n_threads=int(os.getenv("VISION_THREADS", "2")),
+            n_batch=1024,
+            flash_attn=True,
+            use_mmap=True,
+            use_mlock=False,
             verbose=False,
         )
+        try:
+            _LLM = Llama(**llama_kwargs)
+        except TypeError:
+            llama_kwargs.pop("flash_attn", None)
+            _LLM = Llama(**llama_kwargs)
         return _LLM
 
 
@@ -216,15 +210,30 @@ def _color_name(r, g, b):
 
 
 def pixel_stats(im):
-    """Color ka sach code se. Model se mat pucho."""
+    """Color, edge_density, aur background ka sach code se (no model needed)."""
     w, h = im.size
-    px = list(im.resize((128, 128)).getdata())
+    small = im.resize((128, 128))
+    px = list(small.getdata())
     ratio = sum(1 for r, g, b in px
                 if max(r, g, b) - min(r, g, b) > 35) / max(len(px), 1)
     colors = [c for c, _ in Counter(
         _color_name(r, g, b) for r, g, b in px).most_common(6)]
-    return {"width": w, "height": h, "is_colored": ratio > 0.03,
-            "colors": colors}
+    # Fast horizontal edge density on 128x128 luminance (high => UI/text/diagram)
+    lums = [int(0.299 * r + 0.587 * g + 0.114 * b) for r, g, b in px]
+    edges = sum(1 for i in range(1, len(lums)) if abs(lums[i] - lums[i - 1]) > 28)
+    edge_density = round(edges / max(len(lums) - 1, 1), 3)
+    corners = [
+        im.getpixel((min(2, max(0, w - 1)), min(2, max(0, h - 1)))),
+        im.getpixel((max(0, w - 3), min(2, max(0, h - 1)))),
+        im.getpixel((min(2, max(0, w - 1)), max(0, h - 3))),
+        im.getpixel((max(0, w - 3), max(0, h - 3))),
+    ]
+    avg_corner = sum(sum(c) for c in corners) / 12.0
+    bg = "dark" if avg_corner < 90 else ("light" if avg_corner > 180 else "mixed")
+    return {
+        "width": w, "height": h, "is_colored": ratio > 0.03,
+        "colors": colors, "edge_density": edge_density, "background": bg,
+    }
 
 
 def visual_tokens(w, h):
@@ -267,19 +276,37 @@ def _open_pil(source):
 
 
 def prepare_image(path, mode="direct", text_heavy=False):
-    """Size type ke hisab se. Badi image = zyada token = aadha jawab."""
+    """Size type ke hisab se: normal 512 visual tokens, screenshot/text_heavy 736 max."""
     im = _open_pil(path)
     stats = pixel_stats(im)
     if mode in ("character", "crop"):
-        out = _resize_budget(im, 672, 576)
+        out = _resize_budget(im, 672, 512)
+    elif text_heavy or mode == "screenshot":
+        out = _resize_budget(im, 896, 736)
     else:
-        out = _resize_budget(im, 896, 900)
+        out = _resize_budget(im, 768, 512)
     return {
         "data_uri": _to_data_uri(out, text_heavy=text_heavy),
         "stats": stats,
         "sent_size": out.size,
         "visual_tokens": visual_tokens(*out.size),
     }
+
+
+def tile_top_bottom_uris(path, text_heavy=True, overlap_ratio=0.12):
+    """Tiling rule: only 2 overlapping tiles (top + bottom) when text is small/missing — never 4 default tiles."""
+    im = _open_pil(path)
+    w, h = im.size
+    mid = h // 2
+    ov = max(12, int(h * overlap_ratio))
+    top_box = (0, 0, w, min(h, mid + ov))
+    bot_box = (0, max(0, mid - ov), w, h)
+    top_im = _resize_budget(im.crop(top_box), 896, 736)
+    bot_im = _resize_budget(im.crop(bot_box), 896, 736)
+    return [
+        _to_data_uri(top_im, text_heavy=text_heavy),
+        _to_data_uri(bot_im, text_heavy=text_heavy),
+    ]
 
 
 def crop_data_uri(path, region="center", text_heavy=False):
@@ -298,8 +325,7 @@ def crop_data_uri(path, region="center", text_heavy=False):
 
 
 # ---------- Vision call ----------
-def call_vision(llm, prompt, task="direct", data_uri=None):
-    """Saaf prompt: 2 line system, image, ek sawal. OCR/schema/history nahi."""
+def _build_messages(prompt, data_uri=None):
     if data_uri:
         content = [
             {"type": "image_url", "image_url": {"url": data_uri}},
@@ -307,14 +333,42 @@ def call_vision(llm, prompt, task="direct", data_uri=None):
         ]
     else:
         content = prompt
-    messages = [
+    return [
         {"role": "system", "content":
          "Answer only from the image. If not visible, say: not clearly visible."},
         {"role": "user", "content": content},
     ]
+
+
+def call_vision(llm, prompt, task="direct", data_uri=None):
+    """Saaf prompt: 2 line system, image, ek sawal. OCR/schema/history nahi."""
+    messages = _build_messages(prompt, data_uri=data_uri)
     with _LOCK:
         out = llm.create_chat_completion(messages, **SAMPLING[task])
     return (out["choices"][0]["message"]["content"] or "").strip()
+
+
+def stream_vision(llm, prompt, task="direct", data_uri=None):
+    """Gemini-style streaming: yield tokens immediately under Queue 1 lock."""
+    messages = _build_messages(prompt, data_uri=data_uri)
+    cfg = dict(SAMPLING[task])
+    with _LOCK:
+        try:
+            stream = llm.create_chat_completion(messages, stream=True, **cfg)
+            for chunk in stream:
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = (choices[0].get("delta") or {}).get("content", "")
+                if delta:
+                    yield delta
+            return
+        except TypeError:
+            pass
+        out = llm.create_chat_completion(messages, **cfg)
+        full = (out["choices"][0]["message"]["content"] or "").strip()
+        if full:
+            yield full
 
 
 def parse_json_safe(text):
@@ -590,9 +644,46 @@ def analyze_image(path, user_question, ocr_text="", mode="depth",
     }
 
 
+def stream_direct_answer(path, question, ocr_text="", llm=None):
+    """Gemini Step 2: resize to 512/736 token budget, then stream direct answer tokens first."""
+    llm = llm or load_model()
+    text_heavy = guess_type_hint(ocr_text) in ("screenshot", "document", "table", "code_screenshot")
+    prep = prepare_image(path, "direct", text_heavy=text_heavy)
+    task = "describe" if any(k in (question or "").lower() for k in ("explain", "detail", "describe", "batao kya hai")) else "direct"
+    yield from stream_vision(llm, str(question), task=task, data_uri=prep["data_uri"])
+
+
+def stream_extract_facts(path, ocr_text="", llm=None):
+    """Yield raw JSON tokens with stream=True so BgExtractManager can abort per-token when live user arrives."""
+    llm = llm or load_model()
+    text_heavy = guess_type_hint(ocr_text) in ("screenshot", "document", "table", "code_screenshot")
+    prep = prepare_image(path, "direct", text_heavy=text_heavy)
+    hint = guess_type_hint(ocr_text)
+    prompt = (
+        "Return ONLY valid JSON. First decide subject_type from: "
+        + ", ".join(IMAGE_TYPES) + ". Hint, may be wrong: " + hint + "\n"
+        "Keys: subject_type, summary, texts, persons, objects, colors, layout, type_specific, missing_fields.\n"
+        "OCR (image hi sach hai): " + (ocr_text or "").strip()[:1200]
+    )
+    yield from stream_vision(llm, prompt, task="extract", data_uri=prep["data_uri"])
+
+
+def extract_facts_background(path, ocr_text="", search_fn=None, llm=None):
+    """Gemini Step 3: run extract + validate + clues behind the scenes after streaming answer."""
+    llm = llm or load_model()
+    text_heavy = guess_type_hint(ocr_text) in ("screenshot", "document", "table", "code_screenshot")
+    prep = prepare_image(path, "direct", text_heavy=text_heavy)
+    facts = extract_facts(llm, prep, ocr_text)
+    if facts.get("subject_type") in ("anime", "manga"):
+        clues = identity_clues(llm, path, search_fn=search_fn)
+        if clues:
+            facts["identity"] = clues
+    return {"facts": facts, "facts_compact": compress_facts(facts)}
+
+
 def answer_followup(path, question, facts, ocr_text="",
                     search_fn=None, llm=None):
-    """Pehle saved facts, detail missing ho tabhi vision crop. Har baar full run nahi."""
+    """Pehle saved facts, detail missing ho tabhi vision ya 2 overlapping tile. Har baar full run nahi."""
     llm = llm or load_model()
     if isinstance(facts, str):
         facts = parse_json_safe(facts)
@@ -606,6 +697,13 @@ def answer_followup(path, question, facts, ocr_text="",
         direct = call_vision(llm, str(question), "direct", prep["data_uri"])
         if not re.search(r"nahi dikh|not clearly visible", direct, re.I):
             answer = direct
+        elif any(k in q for k in ("text", "likha", "read", "padh", "list", "number", "table", "chart", "bubble")):
+            # Only 2 overlapping tiles (top + bottom) when text is small/missing — never 4 default tiles
+            for tile_uri in tile_top_bottom_uris(path, text_heavy=True):
+                tile_ans = call_vision(llm, str(question), "direct", tile_uri)
+                if tile_ans and not re.search(r"nahi dikh|not clearly visible", tile_ans, re.I):
+                    answer = tile_ans
+                    break
     return {"answer": answer, "facts": facts,
             "facts_compact": compress_facts(facts or {}),
             "flags": check_answer(answer, facts or {}, ocr_text),

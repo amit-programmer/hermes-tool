@@ -53,10 +53,15 @@ def image_hash(data: bytes) -> str:
     return hashlib.sha256(data or b"").hexdigest()[:16]
 
 
-def ocr_image(path_or_bytes: Any, min_conf: float = 55.0) -> Tuple[str, List[str]]:
+def ocr_image(
+    path_or_bytes: Any,
+    min_conf: float = 55.0,
+    invert: Optional[bool] = None,
+    psm: int = 6,
+) -> Tuple[str, List[str]]:
     """
-    OCR-first extraction with EXIF transpose + 2x upscale (<1200px) + strict >2 readable chars gate.
-    Returns ("", []) whenever OCR fails the gate (so e.g. 'vw' does NOT poison vision prompts).
+    OCR extraction with EXIF transpose + 2x upscale (<1200px) + strict >2 readable chars gate.
+    When `invert` is bool, runs only that single pass with the chosen `--psm` mode.
     """
     if pytesseract is None:
         return "", []
@@ -70,12 +75,13 @@ def ocr_image(path_or_bytes: Any, min_conf: float = 55.0) -> Tuple[str, List[str
         img = ImageOps.exif_transpose(img.convert("RGB"))
         if max(img.size) < 1200:
             img = img.resize((img.width * 2, img.height * 2), Image.Resampling.BICUBIC)
+        views = (ImageOps.invert(img) if invert else img,) if invert is not None else (img, ImageOps.invert(img))
         words: List[str] = []
         seen = set()
-        for view in (img, ImageOps.invert(img)):
+        for view in views:
             try:
                 data = pytesseract.image_to_data(
-                    view, config="--psm 6", output_type=pytesseract.Output.DICT
+                    view, config=f"--psm {int(psm)}", output_type=pytesseract.Output.DICT
                 )
                 n = len(data.get("text", []))
                 for i in range(n):
@@ -91,7 +97,6 @@ def ocr_image(path_or_bytes: Any, min_conf: float = 55.0) -> Tuple[str, List[str
                 pass
         joined = " ".join(words).strip()
         readable_chars = sum(1 for c in joined if c.isalnum())
-        # Rule 3: require > 2 readable characters across image (drop isolated 'vw' noise)
         if readable_chars <= 2 and joined.lower() not in _DIAGRAM_SHORT_TOKENS:
             return "", []
         return joined, words

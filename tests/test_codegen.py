@@ -902,7 +902,8 @@ def test_image_video_and_lazy_moondream_vision():
         # Fix 2: Vision stays warm in RAM during 300s window, unloads only after >=300s idle
         assert mgr.current_type == "vision"
         assert vision_calls[0][0]["n_ctx"] == 4096
-        assert vision_calls[0][0]["n_threads"] == 4
+        assert vision_calls[0][0]["n_threads"] == 2
+        assert vision_calls[0][0]["n_batch"] == 1024
         assert vision_calls[0][0]["n_gpu_layers"] == 0
         assert asyncio.run(mgr.unload_if_vision_idle()) is False
         mgr._last_vision_used_at = time.time() - 310.0
@@ -1087,7 +1088,7 @@ def test_universal_vision_pipeline_and_fixes():
     )
 
     assert len(image_hash(b"test-bytes")) == 16
-    assert VISION_IDLE_TIMEOUT == 300.0 and VISION_MAX_TOKENS == 640 and VISION_TEMPERATURE == 0.1
+    assert VISION_IDLE_TIMEOUT == 300.0 and VISION_MAX_TOKENS == 512 and VISION_TEMPERATURE == 0.1
 
     # Classify types cleanly
     assert classify_image_type("Character hairstyle aur kapde batao", "boy blue") == "character"
@@ -1235,7 +1236,7 @@ def test_depth_v3_dudo_manga_6_prompts():
     from services.vision_pipeline import is_clean_ocr_token, sanitize_vision_text, validate_depth_schema
 
     # 1. Decoding defaults & strict >2 char OCR gate ('vw' rejected)
-    assert VISION_CHAT_MAX_TOKENS == 384
+    assert VISION_CHAT_MAX_TOKENS == 256
     assert VISION_TEMPERATURE == 0.1
     assert is_clean_ocr_token("vw", 88.0) is False
     assert is_clean_ocr_token("mu", 95.0) is False
@@ -1425,20 +1426,32 @@ def test_vision_engine_v5_end_to_end():
         tmp_path = tf.name
 
     try:
-        # 1. Size / visual token budget keeps 1221x873 <= 896px and visual tokens <= 900
-        prep = v5.prepare_image(tmp_path, mode="direct", text_heavy=True)
-        assert max(prep["sent_size"]) <= 896
-        assert prep["visual_tokens"] <= 900
-        assert prep["stats"]["is_colored"] is True
+        # 1. Size / visual token budget: screenshot <= 736, normal photo <= 512
+        prep_scr = v5.prepare_image(tmp_path, mode="direct", text_heavy=True)
+        assert max(prep_scr["sent_size"]) <= 896
+        assert prep_scr["visual_tokens"] <= 736
+        assert prep_scr["stats"]["is_colored"] is True
 
-        # 2. Fake LLM testing 3-pass analyze_image (extract + direct + clues + search_fn + check_answer repair)
+        prep_norm = v5.prepare_image(tmp_path, mode="direct", text_heavy=False)
+        assert prep_norm["visual_tokens"] <= 512
+
+        # 2-tile overlap only (never 4 default tiles)
+        tiles = v5.tile_top_bottom_uris(tmp_path, text_heavy=True)
+        assert len(tiles) == 2
+
+        # 2. Fake LLM testing 3-pass analyze_image + true streaming + background extract
         class FakeV5LLM:
             def __init__(self):
                 self.calls = []
-            def create_chat_completion(self, messages, **kw):
+            def create_chat_completion(self, messages, stream=False, **kw):
                 user_c = messages[1]["content"]
                 txt = user_c[1]["text"] if isinstance(user_c, list) else str(user_c)
-                self.calls.append((txt, kw.get("temperature")))
+                self.calls.append((txt, kw.get("temperature"), kw.get("max_tokens"), stream))
+                if stream:
+                    def _gen():
+                        for tok in ("Screenshot ", "me ", "315 ", "contributions."):
+                            yield {"choices": [{"delta": {"content": tok}}]}
+                    return _gen()
                 if "Return ONLY valid JSON. First decide subject_type" in txt:
                     return {"choices": [{"message": {"content": json.dumps({
                         "subject_type": "diagram",
@@ -1453,10 +1466,15 @@ def test_vision_engine_v5_end_to_end():
                     })}}]}
                 if "Image facts, sirf yahi sach hai" in txt:
                     return {"choices": [{"message": {"content": "Screenshot me 315 contributions aur 120 followers dikh rahe hain."}}]}
-                # Direct call returns an invented number first so compose_answer fixes it cleanly
                 return {"choices": [{"message": {"content": "Total 999888 contributions hain."}}]}
 
         fake_llm = FakeV5LLM()
+        streamed = "".join(v5.stream_direct_answer(tmp_path, "Isme kya hai?", ocr_text="Followers 120", llm=fake_llm))
+        assert "315 contributions" in streamed
+
+        bg_res = v5.extract_facts_background(tmp_path, ocr_text="Followers 120\nContributions: 315", llm=fake_llm)
+        assert bg_res["facts"]["subject_type"] == "screenshot" and len(bg_res["facts_compact"]) <= 1600
+
         res = v5.analyze_image(
             tmp_path,
             "Kitne contributions aur who character hai?",
@@ -1484,6 +1502,112 @@ def test_vision_engine_v5_end_to_end():
         v5._LLM = None
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
+
+
+def test_patches_v6_p0_to_p3():
+    """Verify P0-P3 patches_v6: smart OCR once/hash cache/psm, cancelable BgExtractManager, pinned files, route_message, answer_needs_recheck, and SessionImages."""
+    import time
+    from PIL import Image
+    from services.patches_v6 import (
+        BgExtractManager,
+        SessionImages,
+        answer_needs_recheck,
+        cache_key,
+        choose_psm,
+        ocr_once,
+        pinned_model_files,
+        route_message,
+        should_run_ocr,
+    )
+    from services.image_analyzer import analyze_image_pil_and_bgr
+
+    # P0.1: OCR skip on low-edge photo/anime, run on screenshot/edge_density>0.08, psm 11/6/7, hash cache, no duplicate OCR
+    assert should_run_ocr({"edge_density": 0.02}, "unknown") is False
+    assert should_run_ocr({"edge_density": 0.12}, "unknown") is True
+    assert should_run_ocr({"edge_density": 0.01}, "screenshot") is True
+    assert choose_psm("screenshot") == 11
+    assert choose_psm("document") == 6
+    assert choose_psm("screenshot", region=True) == 7
+
+    calls = []
+    def _fake_ocr(inv, psm):
+        calls.append((inv, psm))
+        return "" if not inv else "DARK TEXT READ SUCCESSFULLY"
+
+    txt1 = ocr_once("h_dark_1", _fake_ocr, {"edge_density": 0.15, "background": "dark"}, "screenshot")
+    assert txt1 == "DARK TEXT READ SUCCESSFULLY" and calls == [(False, 11), (True, 11)]
+    # Second lookup hits _OCR_CACHE cleanly
+    txt2 = ocr_once("h_dark_1", _fake_ocr, {"edge_density": 0.15, "background": "dark"}, "screenshot")
+    assert txt2 == txt1 and len(calls) == 2
+
+    # Light background with empty OCR does NOT run inverted pass; analyze_image_pil_and_bgr(..., run_ocr=False) emits no OCR
+    calls_light = []
+    txt_photo = ocr_once("h_photo_1", lambda inv, p: calls_light.append(inv) or "", {"edge_density": 0.02, "background": "light"}, "unknown")
+    assert txt_photo == "" and calls_light == []
+    im_small = Image.new("RGB", (100, 100), (20, 40, 80))
+    no_ocr_res = analyze_image_pil_and_bgr(im_small, run_ocr=False)
+    assert no_ocr_res["text"] == "" and no_ocr_res["facts_json"]["labels"] == []
+
+    # P0.2: Streaming BgExtractManager cancels cleanly mid-stream on live user and restarts on re-schedule
+    saved_docs = []
+    def _slow_stream():
+        for tok in ('{"subject_type":', ' "screenshot",', ' "summary": "done"}'):
+            time.sleep(0.03)
+            yield tok
+
+    mgr = BgExtractManager(_slow_stream, lambda s: saved_docs.append(s), debounce_s=0.05)
+    mgr.schedule()
+    time.sleep(0.08)
+    mgr.cancel_for_live_user()
+    if mgr.thread:
+        mgr.thread.join(timeout=1.0)
+    assert mgr.pending is True and saved_docs == []
+
+    mgr.schedule()
+    if mgr.thread:
+        mgr.thread.join(timeout=2.0)
+    assert mgr.pending is False and len(saved_docs) == 1 and '"screenshot"' in saved_docs[0]
+
+    # P1: Pinned model files raise clear error without 404 guess, cache_key stable
+    import os
+    prev_m = os.environ.get("VISION_MODEL_PATH")
+    os.environ["VISION_MODEL_PATH"] = "nonexistent_missing_model.gguf"
+    try:
+        raised = False
+        try:
+            pinned_model_files()
+        except FileNotFoundError as exc:
+            raised = "env me sahi naam pin karo" in str(exc)
+        assert raised is True
+    finally:
+        if prev_m is None:
+            os.environ.pop("VISION_MODEL_PATH", None)
+        else:
+            os.environ["VISION_MODEL_PATH"] = prev_m
+
+    assert cache_key("abc123", "  Top   Left? ", "vision_crop") == cache_key("abc123", "top left?", "vision_crop")
+
+    # P2: Intent router (spatial crop, small code in vision, big coding to Granite, numbers, unrelated nontech) + recheck
+    assert route_message("Top left corner ka color kya hai?", True, {"summary": "x"}) == "vision_crop"
+    assert route_message("Is jaisa ek HTML button bana do", True, {"summary": "x"}) == "vision_small_code"
+    assert route_message("Poora Express backend API banao", True, {"summary": "x"}) == "coding_big"
+    assert route_message("Kitne contributions dikh rahe hain?", True, {"numbers_in_image": ["315"]}) == "compose_facts"
+    assert route_message("Kitne items hain?", True, {"summary": "x"}) == "vision_direct"
+    assert route_message("Aaj Delhi me ghumne ki 3 jagah batao", True, {"summary": "x"}) == "nontech"
+
+    assert answer_needs_recheck("Total 987654 items hain", {"texts": ["315"]}) is True
+    assert answer_needs_recheck("Total 315 items hain", {"texts": ["315"]}) is False
+    assert answer_needs_recheck("Image me nahi dikh raha", {"texts": ["315"]}) is True
+
+    # P3: SessionImages retains last 2 images and compares via facts_compact
+    si = SessionImages(max_images=2)
+    si.add("img1.jpg", "h1", '{"summary":"first"}')
+    assert si.comparison_prompt("Dono me kya fark hai?") is None
+    si.add("img2.jpg", "h2", '{"summary":"second"}')
+    si.add("img3.jpg", "h3", '{"summary":"third"}')
+    assert len(si.items) == 2 and [i["hash"] for i in si.items] == ["h2", "h3"]
+    cp = si.comparison_prompt("Dono me kya fark hai?")
+    assert cp and "second" in cp and "third" in cp and "first" not in cp
 
 
 if __name__ == '__main__':
@@ -1517,4 +1641,5 @@ if __name__ == '__main__':
     test_depth_v3_dudo_manga_6_prompts()
     test_universal_image_v4_all_types()
     test_vision_engine_v5_end_to_end()
+    test_patches_v6_p0_to_p3()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

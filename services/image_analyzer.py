@@ -511,14 +511,14 @@ def _detect_absent_flags(ocr_text: str) -> Tuple[str, str]:
     return specific_db, specific_cloud
 
 
-def analyze_image_pil_and_bgr(pil_img: Image.Image, bgr_img: Optional[Any] = None) -> Dict[str, Any]:
+def analyze_image_pil_and_bgr(pil_img: Image.Image, bgr_img: Optional[Any] = None, run_ocr: bool = True) -> Dict[str, Any]:
     """
-    Run 4-Layer analysis (resize <= 1024px -> OCR+Positions -> Colors+Shapes -> Logo Map -> Relations)
-    for both still images and sampled video frames.
+    Run deterministic pixel/color/shape analysis (plus 4-layer OCR when run_ocr=True).
+    Universal ingest passes run_ocr=False so Tesseract never runs twice on uploads.
     """
     capped = _cap_image_size(pil_img, _MAX_IMAGE_DIM)
     colors = _extract_colors_from_pil(capped)
-    ocr_text, positioned_items = _extract_ocr_layer1(capped, colors["bg_rgb"])
+    ocr_text, positioned_items = _extract_ocr_layer1(capped, colors["bg_rgb"]) if run_ocr else ("", [])
     shape_desc, font_desc, box_count = _detect_circle_gap_font_and_boxes(capped, colors["is_dark_bg"])
     frameworks = _map_frameworks_layer3(ocr_text, positioned_items)
     relations = _infer_relations_layer4(positioned_items)

@@ -17,6 +17,7 @@ from typing import List, Dict, Optional, Any
 
 from chat_memory import ChatMemory, ChatMessage, estimate_tokens
 from pinned_docs import PinnedDocs, PinnedDocRef
+from services.patches_v6 import SessionImages
 
 try:
     from services.fast_config import FAST_SETTINGS
@@ -55,6 +56,7 @@ class SessionState:
         # Decoupled components:
         self.chat: ChatMemory = ChatMemory(session_id=session_id, max_messages=max_turns)
         self.docs: PinnedDocs = PinnedDocs(session_id=session_id)
+        self.images: SessionImages = SessionImages(max_images=2)
         self._lock: threading.RLock = threading.RLock()
 
     @property
@@ -93,16 +95,30 @@ class SessionState:
         size_kb: float = 0.0,
         doc_id: Optional[str] = None
     ) -> PinnedDocRef:
-        """Pins a document to disk working memory via PinnedDocs."""
+        """Pins a document to disk working memory via PinnedDocs (and records last 2 images in SessionImages)."""
         with self._lock:
             self.touch()
-            return self.docs.pin_file(
+            ref = self.docs.pin_file(
                 filename=filename,
                 extracted_text=extracted_text,
                 summary=summary,
                 size_kb=size_kb,
                 doc_id=doc_id
             )
+            txt = extracted_text or ""
+            if "[UNIVERSAL MEDIA JSON]" in txt or '"file_type":"image"' in txt or '"file_type": "image"' in txt:
+                import json as _json, re as _re
+                m = _re.search(r"\[UNIVERSAL MEDIA JSON\]\s*(.*?)\s*\[/UNIVERSAL MEDIA JSON\]", txt, _re.DOTALL)
+                if m:
+                    try:
+                        dj = _json.loads(m.group(1).strip())
+                        ih = str(dj.get("image_hash") or ref.doc_id)
+                        ip = str(dj.get("image_path") or filename)
+                        fc = _json.dumps({k: dj.get(k) for k in ("subject_type", "summary", "texts", "persons", "objects", "colors", "numbers_in_image") if dj.get(k)}, ensure_ascii=False)[:1600]
+                        self.images.add(ip, ih, fc)
+                    except Exception:
+                        pass
+            return ref
 
     def remove_document(self, doc_id_or_name: str) -> bool:
         """Unpins a document and cleans up disk file."""
