@@ -150,6 +150,20 @@ def fetch_page_text(url: str) -> str:
         return ""
 
 
+def search_results_list(query: str, max_results: int = 4) -> list:
+    """Return structured [{"title", "snippet", "url"}] list via Tavily -> DuckDuckGo without date injection (used for character trait lookup)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    t = search_tavily(q, max_results=max_results, days=365)
+    if t.get("ok") and t.get("results"):
+        return t["results"]
+    d = search_duckduckgo(q, max_results=max_results)
+    if d.get("ok") and d.get("results"):
+        return d["results"]
+    return []
+
+
 # ---------- MAIN - Dono ko jodo ----------
 def search_both(query: str) -> dict:
     dated_query = _append_date_context(query)

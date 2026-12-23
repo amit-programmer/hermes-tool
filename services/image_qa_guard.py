@@ -80,13 +80,13 @@ def extract_facts_json_from_doc(doc_text: str) -> Optional[Dict[str, Any]]:
 
 
 def is_stale_media_cache(ext_txt: str, doc_type: str = "") -> bool:
-    """Fix 5 & Rule 4: Invalidate cached/Neon image entries built with baseline or pre-v5 schema so they auto re-ingest."""
+    """Fix 5 & Rule P1: Invalidate cached/Neon image entries built with baseline or pre-v6 schema so poisoned v5 rows are ignored."""
     txt = ext_txt or ""
     dt = (doc_type or "").lower()
     if dt == "image" or "[IMAGE FACTS]" in txt or "Image Document:" in txt[:250]:
         if '"vision_model":"baseline"' in txt or '"vision_model": "baseline"' in txt:
             return True
-        if '"schema_version":"v5"' not in txt and '"schema_version": "v5"' not in txt:
+        if '"schema_version":"v6"' not in txt and '"schema_version": "v6"' not in txt:
             return True
     return False
 
@@ -151,7 +151,7 @@ def detect_triggered_update_field(
         overall_conf = float(depth_json.get("overall_confidence") or conf_raw.get("overall") or 0.75)
     else:
         field_conf = None
-        overall_conf = float(conf_raw or 0.0)
+        overall_conf = float(conf_raw) if conf_raw is not None else float(depth_json.get("overall_confidence") or 0.75)
     fmeta = (depth_json.get("field_meta") or {}).get(detected_field or "") or {}
     miss_map = depth_json.get("missing") if isinstance(depth_json.get("missing"), dict) else {}
     explicit_wrong = any(k in p for k in ("galat", "wrong", "dobara check", "recheck"))

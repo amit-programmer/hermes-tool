@@ -151,12 +151,14 @@ from services.fix_cutoff_speed_quality import resolve_max_tokens
 from services.neon_db import (
     get_doc_by_hash as neon_get_doc_by_hash,
     get_history as neon_get_history,
+    get_image_identity as neon_get_image_identity,
     get_stats as neon_get_stats,
     init_db as neon_init_db,
     prune_old_sessions as neon_prune_sessions,
     save_chat as neon_save_chat,
     save_doc as neon_save_doc,
     save_feedback as neon_save_feedback,
+    save_image_identity as neon_save_image_identity,
     search_old_chats as neon_search_chats,
 )
 from services.doc_context import (
@@ -213,6 +215,17 @@ from services.vision_engine_v5 import (
     stream_extract_facts as v5_stream_extract_facts,
     validate_and_fix as v5_validate_and_fix,
 )
+from services.vision_fix_v7 import (
+    clean_poisoned_json,
+    parse_caption as v7_parse_caption,
+    region_colors as v7_region_colors,
+    route_v7,
+    wants_json as v7_wants_json,
+)
+from services.identity_search import (
+    answer_prompt as id_answer_prompt,
+    identity_answer as id_search_answer,
+)
 from services.patches_v6 import (
     BgExtractManager,
     answer_needs_recheck as v6_answer_needs_recheck,
@@ -225,6 +238,7 @@ from services.web_both import (
     format_web_sources,
     needs_fresh_web,
     search_both,
+    search_results_list,
 )
 from services.warmup_fix_v4 import warmup_model_on_startup, keep_warm_loop
 from services.coding_model_cpu_only_v3 import (
@@ -648,16 +662,28 @@ def _schedule_v5_bg_extract(img_s: str, base_fj: dict, sess_id: Optional[str]) -
         return v5_stream_extract_facts(img_s, "")
 
     def _save_fn(full_text: str):
-        parsed = v5_parse_json_safe(full_text)
-        if not parsed:
+        cap_info = v7_parse_caption(full_text)
+        parsed = v5_parse_json_safe(full_text) if not cap_info["caption"] else {}
+        if not cap_info["caption"] and not parsed:
             return
+        merged_u = dict(base_fj or {})
         try:
             prep = v5_prepare_image(img_s, mode="direct")
-            fixed = v5_validate_and_fix(parsed, "", prep.get("stats") or {})
+            if cap_info["caption"]:
+                merged_u["caption"] = cap_info["caption"]
+                merged_u["summary"] = cap_info["caption"]
+                merged_u["traits"] = cap_info["traits"]
+            elif parsed:
+                merged_u.update(v5_validate_and_fix(parsed, str(merged_u.get("ocr_text") or ""), prep.get("stats") or {}))
+            reg = v7_region_colors(img_s)
+            merged_u["center_colors"] = reg["center"]
+            merged_u["background_colors"] = reg["background"]
         except Exception:
-            fixed = parsed
-        merged_u = dict(base_fj or {})
-        merged_u.update(fixed)
+            if cap_info["caption"]:
+                merged_u["caption"] = cap_info["caption"]
+                merged_u["traits"] = cap_info["traits"]
+        merged_u = clean_poisoned_json(merged_u, ocr_text=str(merged_u.get("ocr_text") or ""))
+        merged_u["schema_version"] = "v6"
         merged_u["extract_pending"] = False
         merged_u["compressed_facts"] = v5_compress_facts(merged_u, max_chars=1600)
         from services.universal_ingest import render_image_facts_header, render_universal_media_doc
@@ -667,10 +693,10 @@ def _schedule_v5_bg_extract(img_s: str, base_fj: dict, sess_id: Optional[str]) -
         )
         if sess_id:
             su = session_memory_store.get_or_create(sess_id)
-            su.pin_document(filename="image_v5", extracted_text=upd_doc, summary=str(merged_u.get("summary") or "")[:200], size_kb=0.0)
+            su.pin_document(filename="image_v6", extracted_text=upd_doc, summary=str(merged_u.get("caption") or merged_u.get("summary") or "")[:200], size_kb=0.0)
         ih = str(merged_u.get("image_hash") or "")
         if ih:
-            neon_save_doc(sess_id or "default", ih, "image_v5", upd_doc, "image")
+            neon_save_doc(sess_id or "default", ih, "image_v6", upd_doc, "image")
 
     mgr = BgExtractManager(stream_extract_fn=_stream_fn, save_fn=_save_fn, debounce_s=3.0)
     _bg_extract_managers[key] = mgr
@@ -944,7 +970,7 @@ async def handle_chat(
                                 "If any key is unclear or uncolored, set value to 'not clearly visible'. No extra keys, no prose outside JSON.]"
                             )
                             thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash) if cache_cat == "image" else ""
-                            is_v3_depth = isinstance(facts_json, dict) and facts_json.get("schema_version") in ("v3", "v4", "v5")
+                            is_v3_depth = isinstance(facts_json, dict) and facts_json.get("schema_version") in ("v3", "v4", "v5", "v6")
                             if thumb_b64 and not is_v3_depth:
                                 used_vision_model = True
                                 raw_j = await safe_dual_manager.generate_vision_safe(
@@ -970,20 +996,48 @@ async def handle_chat(
                             else:
                                 parsed_final = parsed_j
                             ans = format_strict_json_answer(parsed_final, requested_json_keys, fallback_json=facts_json)
-                        elif cache_cat == "image" and isinstance(facts_json, dict) and facts_json.get("schema_version") == "v5":
+                        elif cache_cat == "image" and isinstance(facts_json, dict) and facts_json.get("schema_version") in ("v5", "v6"):
                             img_path_cand = str(facts_json.get("image_path") or "")
                             img_src = img_path_cand if (img_path_cand and os.path.exists(img_path_cand)) else get_session_media_thumb(session_id, doc_hash=doc_hash)
+                            v7_r = route_v7(msg, has_caption=bool(facts_json.get("caption") or facts_json.get("summary")))
                             v5_tried = False
-                            if img_src and getattr(safe_dual_manager.ingest_vision_once, "__qualname__", "") == "DualModelManagerSafe.ingest_vision_once":
+
+                            # P2: Trait-based web search + >=3 trait confirmation ONLY when user asks character identity
+                            if v7_r == "identity_search":
+                                traits = list(facts_json.get("traits") or [])
+                                if not traits and img_src and getattr(safe_dual_manager.ingest_vision_once, "__qualname__", "") == "DualModelManagerSafe.ingest_vision_once":
+                                    try:
+                                        bg_cap = await asyncio.to_thread(v5_extract_bg, img_src, str(facts_json.get("ocr_text") or ""))
+                                        if isinstance(bg_cap, dict) and bg_cap.get("facts"):
+                                            facts_json.update(bg_cap["facts"])
+                                            traits = list(facts_json.get("traits") or [])
+                                    except Exception:
+                                        pass
+                                img_h_id = str(facts_json.get("image_hash") or doc_hash)
+                                cached_id = facts_json.get("identity") or (await asyncio.to_thread(neon_get_image_identity, img_h_id) if img_h_id else None)
+                                verdict = await asyncio.to_thread(id_search_answer, traits, search_results_list, cached_id)
+                                if img_h_id and verdict.get("status") in ("confirmed", "possible") and verdict.get("source") != "cache":
+                                    await asyncio.to_thread(neon_save_image_identity, img_h_id, verdict)
+                                id_prompt = id_answer_prompt(traits, verdict)
+                                ans = await safe_dual_manager.generate_nontech_v2(
+                                    id_prompt, max_tokens=256, history=[], history_text="", doc_text="", allow_continue=False
+                                )
+                                v5_tried = bool(ans)
+                            elif img_src and getattr(safe_dual_manager.ingest_vision_once, "__qualname__", "") == "DualModelManagerSafe.ingest_vision_once":
                                 try:
                                     def _v5_chat_search(q: str) -> str:
                                         try:
                                             return str((search_both(q) or {}).get("answer") or "")
                                         except Exception:
                                             return ""
-                                    v5_fn = v5_analyze_image if (facts_json.get("extract_pending") or v6_route in ("vision_crop", "vision_small_code", "vision_direct")) else v5_answer_followup
+                                    use_direct_vision = (
+                                        v7_r == "live_vision"
+                                        or bool(facts_json.get("extract_pending"))
+                                        or v6_route in ("vision_crop", "vision_small_code", "vision_direct")
+                                    )
+                                    v5_fn = v5_analyze_image if use_direct_vision else v5_answer_followup
                                     v5_args = (
-                                        (img_src, gen_msg, "", "fast" if v6_route in ("vision_crop", "vision_small_code") else "depth", _v5_chat_search)
+                                        (img_src, gen_msg, "", "fast", _v5_chat_search)
                                         if v5_fn is v5_analyze_image
                                         else (img_src, gen_msg, facts_json, "", _v5_chat_search)
                                     )
@@ -992,27 +1046,22 @@ async def handle_chat(
                                         ans = v5_out["answer"]
                                         used_vision_model = True
                                         v5_tried = True
-                                        if v5_route == "compose_facts" and v6_answer_needs_recheck(ans, facts_json):
+                                        if not use_direct_vision and v6_answer_needs_recheck(ans, facts_json):
                                             recheck_out = await asyncio.to_thread(v5_analyze_image, img_src, gen_msg, "", "fast", _v5_chat_search)
                                             if isinstance(recheck_out, dict) and recheck_out.get("answer"):
                                                 ans = recheck_out["answer"]
-                                        if v5_out.get("facts") and facts_json.get("extract_pending"):
-                                            merged_v5 = dict(facts_json)
-                                            merged_v5.update(v5_out["facts"])
-                                            merged_v5["extract_pending"] = False
-                                            merged_v5["compressed_facts"] = v5_out.get("facts_compact") or ""
-                                            facts_json = merged_v5
                                 except Exception as v5_chat_err:
-                                    logger.debug(f"[VisionV5] Fallback to compact-facts Q&A ({v5_chat_err})")
+                                    logger.debug(f"[VisionV7] Fallback to caption Q&A ({v5_chat_err})")
+
                             if not v5_tried:
-                                trig_field = detect_triggered_update_field(msg, facts_json)
-                                thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash)
-                                if thumb_b64 and trig_field:
-                                    logger.info(f"[DepthUpdate v5] Cropped re-extract for field='{trig_field}'...")
-                                    updated_fj, updated_doc = await re_extract_only(trig_field, thumb_b64, facts_json, msg)
-                                    facts_json = updated_fj
-                                    merged_doc = updated_doc
-                                compact_ctx = v5_compress_facts(facts_json, max_chars=1600)
+                                # P0: Use clean caption/traits/region_colors (NO 1-field DepthUpdate crop thrashing!)
+                                cap_txt = str(facts_json.get("caption") or "")
+                                cap_traits = ", ".join(facts_json.get("traits") or [])
+                                reg_c = f"center_colors={facts_json.get('center_colors')}, background_colors={facts_json.get('background_colors')}"
+                                compact_ctx = (
+                                    f"Caption: {cap_txt}\nTraits: {cap_traits}\n{reg_c}\n{v5_compress_facts(facts_json, max_chars=1200)}"
+                                    if cap_txt else v5_compress_facts(facts_json, max_chars=1600)
+                                )
                                 prompt_for_ans = build_answer_prompt(gen_msg, compact_ctx)
                                 ans = await safe_dual_manager.generate_nontech_v2(
                                     prompt_for_ans,
@@ -1023,51 +1072,18 @@ async def handle_chat(
                                     allow_continue=False,
                                 )
                         elif is_media_ctx and (
-                            detect_triggered_update_field(gen_msg, facts_json)
+                            route_v7(gen_msg, has_caption=bool((facts_json or {}).get("caption"))) == "live_vision"
                             or needs_vision_model(gen_msg, doc_text)
                         ):
                             thumb_b64 = get_session_media_thumb(session_id, doc_hash=doc_hash)
-                            trig_field = detect_triggered_update_field(msg, facts_json) if cache_cat == "image" else None
-                            if (
-                                thumb_b64
-                                and isinstance(facts_json, dict)
-                                and facts_json.get("schema_version") in ("v3", "v4", "v5")
-                                and trig_field
-                            ):
-                                logger.info(f"[DepthUpdate v3] Cropped re-extract for field='{trig_field}'...")
-                                updated_fj, updated_doc = await re_extract_only(trig_field, thumb_b64, facts_json, msg)
-                                facts_json = updated_fj
-                                merged_doc = updated_doc
-                                if session_id:
-                                    try:
-                                        sess_u = session_memory_store.get_or_create(session_id)
-                                        upd_fname = (facts_json.get("meta") or {}).get("filename") or "updated_image"
-                                        sess_u.pin_document(
-                                            filename=upd_fname,
-                                            extracted_text=updated_doc,
-                                            summary=str(facts_json.get("summary") or "")[:200],
-                                            size_kb=0.0,
-                                        )
-                                        new_dh = hashlib.sha256(f"DOCUMENT: {upd_fname}\n{updated_doc[:8000]}".encode("utf-8")).hexdigest()[:16]
-                                        save_session_media_thumb(session_id, thumb_b64, doc_hash=new_dh)
-                                    except Exception:
-                                        pass
-                                ans = await safe_dual_manager.generate_nontech_v2(
-                                    gen_msg,
-                                    max_tokens=effective_max,
-                                    history=bounded_history,
-                                    history_text=history_text,
-                                    doc_text=merged_doc,
-                                    allow_continue=False,
-                                )
-                            elif thumb_b64:
+                            if thumb_b64:
                                 logger.info("Routing visual chat query directly to Qwen2-VL-2B Vision with image...")
                                 used_vision_model = True
                                 ans = await safe_dual_manager.generate_vision_safe(
                                     gen_msg,
                                     image_data_url=thumb_b64,
                                     doc_facts=merged_doc,
-                                    max_tokens=120,
+                                    max_tokens=256,
                                 )
                             else:
                                 ans = await safe_dual_manager.generate_nontech_v2(
@@ -1231,14 +1247,16 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
         if cache_cat == "image" and isinstance(facts_json_peek, dict):
             _ip = str(facts_json_peek.get("image_path") or "")
             img_src_peek = _ip if (_ip and os.path.exists(_ip)) else get_session_media_thumb(req.session_id, doc_hash=doc_hash)
+        v7_r_peek = route_v7(clean_last_msg, has_caption=bool(facts_json_peek and (facts_json_peek.get("caption") or facts_json_peek.get("summary")))) if (cache_cat == "image" and isinstance(facts_json_peek, dict)) else ""
         can_stream_v5_vision = bool(
             cache_cat == "image"
             and want_peek != "coding"
             and img_src_peek
             and isinstance(facts_json_peek, dict)
-            and facts_json_peek.get("schema_version") == "v5"
-            and (facts_json_peek.get("extract_pending") or needs_vision_model(clean_last_msg, doc_text))
-            and not is_image_json_request(clean_last_msg, doc_text)
+            and facts_json_peek.get("schema_version") in ("v5", "v6")
+            and v7_r_peek != "identity_search"
+            and (v7_r_peek == "live_vision" or facts_json_peek.get("extract_pending") or needs_vision_model(clean_last_msg, doc_text))
+            and not v7_wants_json(clean_last_msg)
             and not check_missing_fact_question(clean_last_msg, facts_json_peek, doc_text)
             and getattr(safe_dual_manager.ingest_vision_once, "__qualname__", "") == "DualModelManagerSafe.ingest_vision_once"
         )
@@ -2707,8 +2725,8 @@ async def extract_file_endpoint(
                     pass
             return JSONResponse(status_code=400, content={"success": False, "error": f"Security Block: {sec_msg}", "extracted_text": ""})
 
-        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check (v5 vision engine schema; invalidate stale entries)
-        cached_res = get_from_cache(cache_name_key, "extract_v5")
+        # 3. STEP 2A: Content-Hash Scoped Disk Cache Check (v6 caption+traits schema; ignore poisoned pre-v6 entries)
+        cached_res = get_from_cache(cache_name_key, "extract_v6")
         if cached_res and isinstance(cached_res, dict):
             ext_txt_c = cached_res.get("extracted_text", "")
             d_type_c = classify_doc_type(filename, ext_txt_c)
@@ -2761,7 +2779,7 @@ async def extract_file_endpoint(
                     neon_res["session_id"] = session_id
                     neon_res["pinned_to_session"] = True
                     neon_res["doc_id"] = pinned_doc.doc_id
-                save_to_cache(cache_name_key, "extract_v5", neon_res)
+                save_to_cache(cache_name_key, "extract_v6", neon_res)
                 return JSONResponse(status_code=200, content=neon_res)
             logger.info(f"[CacheVersioning] Ignoring stale/baseline Neon entry for '{filename}' ({content_hash}); auto re-ingesting...")
 
@@ -2787,9 +2805,9 @@ async def extract_file_endpoint(
             res["pinned_to_session"] = True
             res["doc_id"] = pinned_doc.doc_id
 
-        # 5. STEP 4: Cache the extraction scoped by content hash (v5 namespace)
+        # 5. STEP 4: Cache the extraction scoped by content hash (v6 namespace)
         if res.get("success", True):
-            save_to_cache(cache_name_key, "extract_v5", res)
+            save_to_cache(cache_name_key, "extract_v6", res)
 
         resp_payload = {k: v for k, v in res.items() if k != "_thumbnail_b64"}
         return JSONResponse(status_code=200, content=resp_payload)

@@ -172,9 +172,9 @@ def test_safe_dual_manager_139_fix():
 
         # Verify CPU-safe load params
         assert init_kwargs[0]["n_ctx"] == 2048
-        assert init_kwargs[0]["n_batch"] == 256
+        assert init_kwargs[0]["n_batch"] == 1024
         assert init_kwargs[0]["n_threads"] == 2
-        assert init_kwargs[0]["n_threads_batch"] == 4
+        assert init_kwargs[0]["n_threads_batch"] == 2
         assert init_kwargs[0]["use_mmap"] is True
         assert init_kwargs[0]["use_mlock"] is False
 
@@ -918,9 +918,10 @@ def test_image_video_and_lazy_moondream_vision():
         img_left.save(buf, format="PNG")
         ing_res = asyncio.run(ingest_image_bytes("dsa.png", buf.getvalue(), size_kb=5.0))
         ujson = ing_res["universal_json"]
-        assert ujson["file_type"] == "image" and ujson["schema_version"] == "v5"
-        for req_k in ("schema_version", "meta", "type_style", "file_type", "subject_type", "summary", "persons", "objects", "colors", "text_present", "texts", "layout", "identity_guess", "missing_fields", "confidence", "source", "missing", "vision_model"):
+        assert ujson["file_type"] == "image" and ujson["schema_version"] == "v6"
+        for req_k in ("schema_version", "meta", "type_style", "file_type", "subject_type", "center_colors", "background_colors", "caption", "traits", "summary", "persons", "objects", "colors", "text_present", "texts", "layout", "missing_fields", "vision_model"):
             assert req_k in ujson
+        assert "confidence" not in ujson and "overall_confidence" not in ujson
         assert "specific_db" not in ujson and "specific_cloud" not in ujson
         assert "[UNIVERSAL MEDIA JSON]" in ing_res["extracted_text"]
         assert extract_facts_json_from_doc(ing_res["extracted_text"])["file_type"] == "image"
@@ -1176,7 +1177,7 @@ def test_6_universal_image_fixes_v2():
     try:
         ing = asyncio.run(ui_mod.ingest_image_bytes("anime.jpg", anime_bytes, size_kb=12.0))
         uj = ing["universal_json"]
-        assert uj["schema_version"] == "v5"
+        assert uj["schema_version"] == "v6"
         assert uj["vision_model"] == "Qwen2-VL-2B"
         assert uj["subject_type"] == "character"
         assert uj["text_present"] is False and uj["texts"] == []
@@ -1190,9 +1191,9 @@ def test_6_universal_image_fixes_v2():
         assert needs_vision_model("is image me character kya pehna hai?", ing["extracted_text"]) is False
         assert needs_vision_model("is character ka naam aur series kya hai?", ing["extracted_text"]) is True
 
-        # Fix 5: Cache versioning invalidates old baseline or pre-v5 entries
+        # Fix 5 & P1: Cache versioning invalidates old baseline or pre-v6 poisoned entries
         assert is_stale_media_cache('{"vision_model": "baseline"}', "image") is True
-        assert is_stale_media_cache('{"schema_version": "v4", "vision_model": "Qwen2-VL-2B"}', "image") is True
+        assert is_stale_media_cache('{"schema_version": "v5", "vision_model": "Qwen2-VL-2B"}', "image") is True
         assert is_stale_media_cache("[IMAGE FACTS]\ntext: DSA", "image") is True
         assert is_stale_media_cache(ing["extracted_text"], "image") is False
     finally:
@@ -1289,14 +1290,14 @@ def test_depth_v3_dudo_manga_6_prompts():
     try:
         res = asyncio.run(ui_mod.ingest_image_bytes("dudo.jpg", panel_bytes, size_kb=8.0))
         uj = res["universal_json"]
-        assert uj["schema_version"] == "v5" and uj["version"] == 1
+        assert uj["schema_version"] == "v6" and uj["version"] == 1
         assert uj["type_style"]["subject_type"] == "illustration"
         assert uj["type_style"]["is_colored"] is False
         assert uj["colors"] == ["black", "white"]
         assert uj["text_present"] is False and uj["texts"] == []
         assert "bubble_text" in uj["missing_fields"] and "jacket_color" in uj["missing_fields"]
         assert uj["identity_guess"]["series"] == "Jujutsu Kaisen"
-        assert isinstance(uj["confidence"], dict) and isinstance(uj["source"], dict) and isinstance(uj["missing"], dict)
+        assert "confidence" not in uj and isinstance(uj["source"], dict) and isinstance(uj["missing"], dict)
 
         # Monochrome short-circuit: jacket color alone answers deterministically without running VL/re-extract
         mono_ans = check_missing_fact_question("Is character ke jacket ka color kya hai?", uj, res["extracted_text"])
@@ -1610,6 +1611,93 @@ def test_patches_v6_p0_to_p3():
     assert cp and "second" in cp and "third" in cp and "first" not in cp
 
 
+def test_vision_fix_v7_and_identity_search():
+    """Verify vision_fix_v7 + identity_search + v6 DB cache: poisoned JSON cleanup, region colors, caption+TRAITS, route_v7, >=3 trait confirmation."""
+    import tempfile
+    import os
+    from PIL import Image, ImageDraw
+    from services.vision_fix_v7 import (
+        caption_prompt,
+        clean_poisoned_json,
+        parse_caption,
+        region_colors,
+        route_v7,
+        verify_identity,
+        wants_json,
+    )
+    from services.identity_search import answer_prompt, build_query, identity_answer, verify
+    from services.neon_db import get_image_identity, save_image_identity
+
+    # 1. Poisoned JSON cleanup (Ves deleted when OCR empty, speech bubble removed on non-manga, layout resolution stripped, model confidence dropped)
+    poisoned = {
+        "subject_type": "anime",
+        "texts": [{"text": "Ves", "position": "left"}],
+        "text_present": True,
+        "objects": [{"name": "speech bubble", "count": 1}, {"name": "jacket", "count": 1}],
+        "layout": {"center": "896x504", "left": "window"},
+        "confidence": {"overall": 0.85},
+        "overall_confidence": 0.85,
+    }
+    cleaned = clean_poisoned_json(poisoned, ocr_text="")
+    assert cleaned["texts"] == [] and cleaned["text_present"] is False
+    assert [o["name"] for o in cleaned["objects"]] == ["jacket"]
+    assert cleaned["layout"]["center"] == "" and cleaned["layout"]["left"] == "window"
+    assert "confidence" not in cleaned and "overall_confidence" not in cleaned
+
+    # 2. Region colors separate center vs background corners
+    im = Image.new("RGB", (300, 300), (245, 245, 245))  # white corners
+    ImageDraw.Draw(im).rectangle((100, 100, 200, 200), fill=(15, 35, 160))  # blue center
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tf:
+        im.save(tf.name, format="PNG")
+        p_col = tf.name
+    try:
+        rc = region_colors(p_col)
+        assert "blue" in rc["center"] and "white" in rc["background"]
+    finally:
+        if os.path.exists(p_col):
+            os.unlink(p_col)
+
+    # 3. Caption prompt + parser + route_v7 + format lock
+    assert "TRAITS:" in caption_prompt()
+    cap = parse_caption("A white-haired character wearing a dark high-collar uniform and black blindfold smiling.\nTRAITS: spiky white hair, black blindfold, dark high collar uniform, smirk")
+    assert "white-haired" in cap["caption"] and len(cap["traits"]) == 4
+
+    assert route_v7("Is character ka jacket color aur expression batao", True) == "live_vision"
+    assert route_v7("Ye kaun character hai aur kis anime ka hai?", True) == "identity_search"
+    assert route_v7("Summary json me do", True) == "json_answer"
+    assert route_v7("Is image me mood kaisa hai", True) == "live_vision"
+    assert route_v7("Is image ka summary batao", True) == "caption_answer"
+    assert route_v7("Batao image kaisi hai", False) == "live_vision"
+    assert wants_json("JSON do") is True and wants_json("Ye kaun hai") is False
+
+    # 4. Identity search: >=3 trait match -> confirmed, 0 match -> not_confirmed, cache skips search
+    gojo_traits = ["spiky white hair", "black blindfold", "dark high collar uniform", "smirk"]
+    q = build_query(gojo_traits)
+    assert "spiky white hair" in q and "black blindfold" in q
+
+    search_calls = []
+    def _mock_gojo_search(query):
+        search_calls.append(query)
+        return [{"title": "Satoru Gojo - Jujutsu Kaisen Wiki", "snippet": "Tall man with spiky white hair, signature black blindfold, and dark high collar uniform with a smirk."}]
+
+    ver_ok = identity_answer(gojo_traits, _mock_gojo_search)
+    assert ver_ok["status"] == "confirmed" and ver_ok["trait_hits"] >= 3 and ver_ok["source"] == "search"
+    assert len(search_calls) == 1
+    assert verify_identity(_mock_gojo_search(q)[0]["snippet"], gojo_traits)["confirmed"] is True
+
+    # Neon/RAM cache hit skips web search
+    save_image_identity("gojo_hash_v6", ver_ok)
+    cached_ver = get_image_identity("gojo_hash_v6")
+    ver_cached = identity_answer(gojo_traits, _mock_gojo_search, cached=cached_ver)
+    assert ver_cached["source"] == "cache" and len(search_calls) == 2  # only manual verify_identity call ran extra
+
+    # Wrong/unrelated search result -> 0 matches -> not_confirmed (no hallucinated name!)
+    ver_bad = verify([{"title": "Ves - Random Indie Character", "snippet": "Red armor warrior in desert."}], gojo_traits)
+    assert ver_bad["status"] == "not_confirmed" and ver_bad["trait_hits"] == 0
+    ap = answer_prompt(gojo_traits, ver_bad)
+    assert "not_confirmed" in ap and "invent mat karo" in ap
+
+
 if __name__ == '__main__':
     test_validation_empty()
     test_validation_invalid_lang()
@@ -1642,4 +1730,5 @@ if __name__ == '__main__':
     test_universal_image_v4_all_types()
     test_vision_engine_v5_end_to_end()
     test_patches_v6_p0_to_p3()
+    test_vision_fix_v7_and_identity_search()
     print("ALL CODEGEN & GUARDRAIL TESTS PASSED PERFECTLY!")

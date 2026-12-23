@@ -41,6 +41,7 @@ from services.vision_engine_v5 import (
     analyze_image as v5_analyze_image,
     prepare_image as v5_prepare_image,
 )
+from services.vision_fix_v7 import clean_poisoned_json, region_colors as v7_region_colors
 from services.patches_v6 import ocr_once
 from services.video_analyzer import analyze_audio_bytes, analyze_video_bytes
 from services.vision_pipeline import (
@@ -86,10 +87,14 @@ def needs_update(data: Optional[Dict[str, Any]], field: str) -> bool:
             return float(conf_map.get(fn) or 0.0) < 0.6
         if isinstance(data.get("missing"), dict) and data["missing"].get(fn) is True:
             return True
+    if isinstance(data.get("missing"), dict) and fn in data["missing"]:
+        return bool(data["missing"][fn])
     fmeta = (data.get("field_meta") or {}).get(fn) or {}
     if isinstance(fmeta, dict) and fmeta:
         return bool(fmeta.get("missing")) or float(fmeta.get("confidence") or 0.0) < 0.6
-    return float(data.get("overall_confidence") or 0.0) < 0.6
+    if "overall_confidence" in data:
+        return float(data.get("overall_confidence") or 0.0) < 0.6
+    return False
 
 
 def add_new_data(
@@ -583,9 +588,17 @@ async def ingest_image_bytes(
         for k in ("summary", "persons", "texts")
     }
 
+    reg_cols = v7_region_colors(capped)
+    cached_id = None
+    try:
+        from services.neon_db import get_image_identity
+        cached_id = get_image_identity(img_h)
+    except Exception:
+        cached_id = None
+
     meta_obj = {"filename": filename, "image_hash": img_h, "width": orig_w, "height": orig_h, "format": img_format, "version": 1, "background": stats.get("background", "unknown"), "visual_tokens": prep["visual_tokens"]}
     universal_json: Dict[str, Any] = {
-        "schema_version": "v5",
+        "schema_version": "v6",
         "image_hash": img_h,
         "image_path": saved_img_path,
         "version": 1,
@@ -595,6 +608,12 @@ async def ingest_image_bytes(
         "is_colored": bool(is_colored),
         "type_style": type_style_obj,
         "type_specific": facts_v4.get("type_specific") or {},
+        "caption": str((vjson or {}).get("caption") or (summary_val if vision_ok else "")),
+        "traits": list((vjson or {}).get("traits") or []),
+        "ocr_text": combined_ocr,
+        "center_colors": reg_cols["center"],
+        "background_colors": reg_cols["background"],
+        "identity": cached_id,
         "summary": summary_val,
         "summary_detail": summary_detail,
         "persons": persons,
@@ -602,7 +621,7 @@ async def ingest_image_bytes(
         "texts": structured_texts,
         "text_present": text_present,
         "colors": colors,
-        "color_breakdown": {"background": type_style_obj["background"], "main_colors": colors, "outfit_color": "unknown (monochrome)" if is_monochrome else "see colors"},
+        "color_breakdown": {"background": type_style_obj["background"], "main_colors": colors, "center_colors": reg_cols["center"], "background_colors": reg_cols["background"]},
         "layout": layout_obj,
         "identity_guess": identity_guess,
         "numbers_in_image": facts_v4.get("numbers_in_image") or [],
@@ -638,18 +657,19 @@ async def ingest_image_bytes(
             }
         )
 
-    # Rule 5 Validation Gate before storing!
+    # Rule 5 Validation Gate + P1 Poison Cleanup before storing!
     ok_val, _val_reasons, universal_json = validate_depth_schema(universal_json, has_face=has_face)
     if not ok_val:
         if any(r in _val_reasons for r in ("dot_slash_collapse", "prompt_or_html_leak")):
             universal_json["summary"] = safe_fallback_summary
+    universal_json = clean_poisoned_json(universal_json, ocr_text=combined_ocr)
 
     universal_json["compressed_facts"] = compress_facts(universal_json, max_chars=1600)
 
     header_lines = render_image_facts_header(
         universal_json,
         filename=filename,
-        dims=f"{orig_w:,}x{orig_h:,}px (VL={min(512, max(capped.size))}px, {img_format}/{img_mode})",
+        dims=f"{orig_w:,}x{orig_h:,}px (VL={min(896, max(capped.size))}px, {img_format}/{img_mode})",
         size_kb=size_kb,
     )
     extracted_text = render_universal_media_doc(universal_json, header_lines)
@@ -665,10 +685,9 @@ async def ingest_image_bytes(
             "format": img_format,
             "subject_type": universal_json["subject_type"],
             "vision_model": universal_json["vision_model"],
-            "schema_version": "v5",
+            "schema_version": "v6",
             "version": universal_json["version"],
             "visual_tokens": prep["visual_tokens"],
-            "confidence": overall_conf,
             "timed_out": bool(vision_res.get("timed_out")),
         },
         "_thumbnail_b64": chat_thumb_uri,

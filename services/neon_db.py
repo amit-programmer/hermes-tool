@@ -75,8 +75,17 @@ def init_db() -> bool:
         filename TEXT NOT NULL,
         extracted_text TEXT NOT NULL,
         doc_type TEXT DEFAULT 'doc',
+        schema_version TEXT DEFAULT 'v6',
+        identity_json TEXT DEFAULT '',
         created_at TIMESTAMPTZ DEFAULT NOW(),
         PRIMARY KEY (session_id, file_hash)
+    );
+    ALTER TABLE docs ADD COLUMN IF NOT EXISTS schema_version TEXT DEFAULT 'v5';
+    ALTER TABLE docs ADD COLUMN IF NOT EXISTS identity_json TEXT DEFAULT '';
+    CREATE TABLE IF NOT EXISTS image_identities (
+        file_hash TEXT PRIMARY KEY,
+        identity_json TEXT NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS sessions (
         session_id TEXT PRIMARY KEY,
@@ -269,6 +278,66 @@ def save_doc(
         except Exception:
             pass
         return False
+
+
+_RAM_IDENTITIES = {}
+
+
+def save_image_identity(file_hash: str, identity_data: dict) -> bool:
+    """Persist verified character identity keyed by image_hash (with safe RAM fallback)."""
+    import json as _json
+    fh = (file_hash or "").strip()[:64]
+    if not fh or not isinstance(identity_data, dict):
+        return False
+    _RAM_IDENTITIES[fh] = dict(identity_data)
+    conn = get_conn()
+    if not conn:
+        return True
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO image_identities (file_hash, identity_json, updated_at) VALUES (%s,%s,NOW()) "
+            "ON CONFLICT (file_hash) DO UPDATE SET identity_json=EXCLUDED.identity_json, updated_at=NOW()",
+            (fh, _json.dumps(identity_data, ensure_ascii=False)),
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+        return True
+    except Exception:
+        try:
+            conn.rollback()
+            conn.close()
+        except Exception:
+            pass
+        return True
+
+
+def get_image_identity(file_hash: str):
+    """Fetch cached character identity by image_hash from Neon or RAM fallback."""
+    import json as _json
+    fh = (file_hash or "").strip()[:64]
+    if not fh:
+        return None
+    if fh in _RAM_IDENTITIES:
+        return dict(_RAM_IDENTITIES[fh])
+    conn = get_conn()
+    if not conn:
+        return None
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT identity_json FROM image_identities WHERE file_hash=%s LIMIT 1", (fh,))
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        if row and row.get("identity_json"):
+            parsed = _json.loads(row["identity_json"])
+            if isinstance(parsed, dict):
+                _RAM_IDENTITIES[fh] = parsed
+                return parsed
+    except Exception:
+        pass
+    return None
 
 
 def get_docs_for_session(session_id: str, limit: int = 3) -> list:

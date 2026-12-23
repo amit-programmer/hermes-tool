@@ -127,8 +127,8 @@ def needs_vision_model(user_prompt: str, doc_text: str = "") -> bool:
         or '"vision_model": "baseline"' in doc
         or (
             ("[IMAGE FACTS]" in doc or "[UNIVERSAL MEDIA JSON]" in doc)
-            and '"schema_version":"v5"' not in doc
-            and '"schema_version": "v5"' not in doc
+            and '"schema_version":"v6"' not in doc
+            and '"schema_version": "v6"' not in doc
         )
     ):
         return True
@@ -447,7 +447,7 @@ class DualModelManagerSafe:
                 from llama_cpp import Llama
 
                 threads = int(os.getenv("VISION_THREADS" if want_norm == "vision" else "CPU_THREADS", "2"))
-                threads_batch = int(os.getenv("CPU_THREADS_BATCH", "4"))
+                threads_batch = int(os.getenv("CPU_THREADS_BATCH", "2"))
                 if want_norm == "vision":
                     import importlib
 
@@ -491,7 +491,7 @@ class DualModelManagerSafe:
                         n_ctx=target_ctx,
                         n_threads=threads,
                         n_threads_batch=threads_batch,
-                        n_batch=256,
+                        n_batch=1024,
                         use_mmap=True,
                         use_mlock=False,
                         verbose=False,

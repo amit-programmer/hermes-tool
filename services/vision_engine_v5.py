@@ -159,6 +159,7 @@ def load_model():
             chat_handler=handler,
             n_ctx=int(os.getenv("VISION_N_CTX", "4096")),
             n_threads=int(os.getenv("VISION_THREADS", "2")),
+            n_threads_batch=int(os.getenv("CPU_THREADS_BATCH", "2")),
             n_batch=1024,
             flash_attn=True,
             use_mmap=True,
@@ -169,6 +170,7 @@ def load_model():
             _LLM = Llama(**llama_kwargs)
         except TypeError:
             llama_kwargs.pop("flash_attn", None)
+            llama_kwargs.pop("n_threads_batch", None)
             _LLM = Llama(**llama_kwargs)
         return _LLM
 
@@ -276,7 +278,7 @@ def _open_pil(source):
 
 
 def prepare_image(path, mode="direct", text_heavy=False):
-    """Size type ke hisab se: normal 512 visual tokens, screenshot/text_heavy 736 max."""
+    """VL width up to 896 inside 512 (normal) / 736 (screenshot/text_heavy) visual token budget."""
     im = _open_pil(path)
     stats = pixel_stats(im)
     if mode in ("character", "crop"):
@@ -284,7 +286,7 @@ def prepare_image(path, mode="direct", text_heavy=False):
     elif text_heavy or mode == "screenshot":
         out = _resize_budget(im, 896, 736)
     else:
-        out = _resize_budget(im, 768, 512)
+        out = _resize_budget(im, 896, 512)
     return {
         "data_uri": _to_data_uri(out, text_heavy=text_heavy),
         "stats": stats,
@@ -654,30 +656,53 @@ def stream_direct_answer(path, question, ocr_text="", llm=None):
 
 
 def stream_extract_facts(path, ocr_text="", llm=None):
-    """Yield raw JSON tokens with stream=True so BgExtractManager can abort per-token when live user arrives."""
+    """P1 Caption pass (3-4 sentences + TRAITS, no rigid 20-key JSON) streamed with cancel_event support."""
+    from services.vision_fix_v7 import caption_prompt
+
     llm = llm or load_model()
     text_heavy = guess_type_hint(ocr_text) in ("screenshot", "document", "table", "code_screenshot")
     prep = prepare_image(path, "direct", text_heavy=text_heavy)
-    hint = guess_type_hint(ocr_text)
-    prompt = (
-        "Return ONLY valid JSON. First decide subject_type from: "
-        + ", ".join(IMAGE_TYPES) + ". Hint, may be wrong: " + hint + "\n"
-        "Keys: subject_type, summary, texts, persons, objects, colors, layout, type_specific, missing_fields.\n"
-        "OCR (image hi sach hai): " + (ocr_text or "").strip()[:1200]
-    )
-    yield from stream_vision(llm, prompt, task="extract", data_uri=prep["data_uri"])
+    yield from stream_vision(llm, caption_prompt(), task="extract", data_uri=prep["data_uri"])
 
 
 def extract_facts_background(path, ocr_text="", search_fn=None, llm=None):
-    """Gemini Step 3: run extract + validate + clues behind the scenes after streaming answer."""
+    """P1 Caption + Traits + Region Colors + Clean Poisoned JSON saved behind the scenes."""
+    from services.vision_fix_v7 import caption_prompt, clean_poisoned_json, parse_caption, region_colors
+
     llm = llm or load_model()
     text_heavy = guess_type_hint(ocr_text) in ("screenshot", "document", "table", "code_screenshot")
     prep = prepare_image(path, "direct", text_heavy=text_heavy)
-    facts = extract_facts(llm, prep, ocr_text)
-    if facts.get("subject_type") in ("anime", "manga"):
-        clues = identity_clues(llm, path, search_fn=search_fn)
-        if clues:
-            facts["identity"] = clues
+    raw_cap = call_vision(llm, caption_prompt(), "extract", prep["data_uri"])
+    cap_data = parse_caption(raw_cap)
+    # If caller/mock returned JSON directly (legacy test mock fallback), parse cleanly
+    if not cap_data["caption"] or cap_data["caption"].lstrip().startswith("{"):
+        parsed_legacy = parse_json_safe(raw_cap)
+        if parsed_legacy:
+            facts = validate_and_fix(parsed_legacy, ocr_text, prep["stats"])
+            facts["caption"] = facts.get("summary") or ""
+            facts["traits"] = parsed_legacy.get("traits") or []
+        else:
+            facts = {"subject_type": guess_type_hint(ocr_text), "caption": raw_cap, "traits": cap_data["traits"]}
+    else:
+        stype = guess_type_hint(ocr_text)
+        if stype == "unknown" and any(w in cap_data["caption"].lower() for w in ("anime", "manga", "illustration", "blindfold", "hair")):
+            stype = "anime"
+        facts = validate_and_fix(
+            {"subject_type": stype, "summary": cap_data["caption"], "caption": cap_data["caption"], "traits": cap_data["traits"]},
+            ocr_text,
+            prep["stats"],
+        )
+        facts["caption"] = cap_data["caption"]
+        facts["traits"] = cap_data["traits"]
+    try:
+        reg = region_colors(path)
+        facts["center_colors"] = reg["center"]
+        facts["background_colors"] = reg["background"]
+    except Exception:
+        pass
+    facts = clean_poisoned_json(facts, ocr_text=ocr_text)
+    facts["extract_pending"] = False
+    facts["schema_version"] = "v6"
     return {"facts": facts, "facts_compact": compress_facts(facts)}
 
 
