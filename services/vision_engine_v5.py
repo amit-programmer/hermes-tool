@@ -337,7 +337,7 @@ def _build_messages(prompt, data_uri=None):
         content = prompt
     return [
         {"role": "system", "content":
-         "Answer only from the image. If not visible, say: not clearly visible."},
+         "Answer only from the image in clear, natural plain text (short sentences or simple bullet points; never output raw JSON unless explicitly asked). If not visible, say: not clearly visible."},
         {"role": "user", "content": content},
     ]
 
@@ -570,10 +570,13 @@ def identity_clues(llm, path, search_fn=None):
 
 def compose_answer(llm, question, facts):
     """Facts se jawab, wahi vision model, text mode. Dusra model nahi ayega."""
+    from services.vision_fix_v7 import facts_to_readable_text, wants_json
+
+    facts_ctx = compress_facts(facts) if wants_json(question) else (facts_to_readable_text(facts) or compress_facts(facts))
     prompt = (
-        "Image facts, sirf yahi sach hai: " + compress_facts(facts) + "\n"
+        "Image facts, sirf yahi sach hai:\n" + str(facts_ctx) + "\n"
         "Question: " + str(question) + "\n"
-        "Format question jaisa rakho. JSON manga hai to sirf user wali keys do. "
+        "Jawab saaf, clear readable plain text ya simple bullet points me do (raw JSON mat do jab tak user explicitly JSON na maange). "
         "Calculation manga hai to calculation dikhao. "
         "Fact nahi hai to bolo: image me nahi dikh raha."
     )

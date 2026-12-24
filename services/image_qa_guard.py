@@ -263,10 +263,12 @@ def format_strict_json_answer(
 def is_image_json_request(prompt: str, doc_text: str = "") -> bool:
     """
     Type 6: User asks for JSON representation of the image/media ('JSON banao', 'JSON do').
-    Must return pure Facts JSON, NOT Python/Flask code.
+    Must return pure Facts JSON, NOT Python/Flask code, and must stay False when user says 'json mat do' / 'text form me do'.
     """
+    from services.vision_fix_v7 import wants_json
+
     p = (prompt or "").lower()
-    if "json" not in p:
+    if not wants_json(p):
         return False
     if any(k in p for k in ("express", "fastapi", "flask", "api endpoint", "route banao", "python script")):
         return False

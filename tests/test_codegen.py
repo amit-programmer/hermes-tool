@@ -1697,6 +1697,36 @@ def test_vision_fix_v7_and_identity_search():
     ap = answer_prompt(gojo_traits, ver_bad)
     assert "not_confirmed" in ap and "invent mat karo" in ap
 
+    # 5. Clear human-readable text enforcement (negation-aware JSON check + no raw JSON leakage)
+    from services.vision_fix_v7 import ensure_text_response, facts_to_readable_text
+    from services.image_qa_guard import is_image_json_request
+    from services.fix_all_v2 import clean_nontech_output
+    from services.universal_image_v4 import build_answer_prompt as v4_build_answer_prompt
+
+    neg_q = "response change karo json mat do me chahta hu text form me do"
+    assert wants_json(neg_q) is False
+    assert wants_json("json nahi chahiye, plain text me do") is False
+    assert is_image_json_request(neg_q, "[IMAGE FACTS]") is False
+    assert route_v7(neg_q, True) == "caption_answer"
+
+    readable = facts_to_readable_text({
+        "subject_type": "anime",
+        "caption": "White-haired character wearing a dark high-collar uniform.",
+        "traits": ["spiky white hair", "black blindfold"],
+        "center_colors": ["black", "white"],
+        "background_colors": ["white"],
+    })
+    assert "Summary:" in readable and "{" not in readable and "}" not in readable
+    p_ans = v4_build_answer_prompt("Is image me kya hai?", '{"subject_type":"anime","summary":"White hair character"}')
+    assert "{" not in p_ans and "Summary:" in p_ans
+
+    raw_json_reply = '```json\n{"summary": "Dark manga portrait", "colors": ["black", "white"]}\n```'
+    plain_reply = ensure_text_response(raw_json_reply, allow_json=False)
+    assert "Dark manga portrait" in plain_reply and "{" not in plain_reply and "```json" not in plain_reply
+    assert "{" in ensure_text_response(raw_json_reply, allow_json=True)
+    cleaned_nt = clean_nontech_output('{"answer": "Ye Satoru Gojo hai", "series": "Jujutsu Kaisen"}')
+    assert "Ye Satoru Gojo hai" in cleaned_nt and "Series: Jujutsu Kaisen" in cleaned_nt and "{" not in cleaned_nt
+
 
 if __name__ == '__main__':
     test_validation_empty()

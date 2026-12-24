@@ -21,7 +21,8 @@ Rules:
 3. Sawaal dobara mat likho, seedha jawab ya message likho.
 4. User ne jitne point mange hain utne hi do; ek baat/line sirf ek hi baar likho, kabhi repeat mat karo.
 5. Agar web data ya document diya hai: sirf matching facts use karo; agar web data prompt se match na kare to ignore kar do.
-6. Agar Context me [IMAGE FACTS], [IMAGE FACTS JSON], [VIDEO FACTS], ya [AUDIO FACTS] diya hai: sirf unhi exact facts/positions (left/right/center)/colors/logos/arrows se seedha jawab do. Facts se bahar koi naam (AWS, MongoDB, Amit, etc.) mat jodo; agar detail missing ho to 'Image me mention nahi hai' bolo."""
+6. Agar Context me [IMAGE FACTS], [IMAGE FACTS JSON], [VIDEO FACTS], ya [AUDIO FACTS] diya hai: sirf unhi exact facts/positions (left/right/center)/colors/logos/arrows se seedha jawab do. Facts se bahar koi naam (AWS, MongoDB, Amit, etc.) mat jodo; agar detail missing ho to 'Image me mention nahi hai' bolo.
+7. Hamesha clear, readable plain text ya simple bullet points me jawab do. Raw JSON format kabhi mat do jab tak user explicitly JSON na maange."""
 
 CODING_SYSTEM = """Tu Somi hai, coding expert.
 Rules:
@@ -168,9 +169,11 @@ def continue_without_repeat(prev_text: str, new_text: str) -> str:
     return "\n".join(out).strip()
 
 
-def clean_nontech_output(text: str) -> str:
+def clean_nontech_output(text: str, allow_json: bool = False) -> str:
     if not text:
         return text
+    from services.vision_fix_v7 import ensure_text_response
+
     t = clean_special_leaks(text)
     t = _SPECIAL.sub("", t)
     for bad in ("User task:", "Explanation:", "User:", "Assistant:"):
@@ -178,7 +181,7 @@ def clean_nontech_output(text: str) -> str:
     t = re.sub(r"\s+(or|both|and|In summary, both)\s*$", ".", t.strip())
     t = t.strip()
     t = re.sub(r"\n{3,}", "\n\n", t)
-    return t
+    return ensure_text_response(t, allow_json=allow_json)
 
 
 def clean_coding_output(text: str, filename: str) -> str:

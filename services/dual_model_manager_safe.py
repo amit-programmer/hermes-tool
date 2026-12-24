@@ -561,6 +561,9 @@ class DualModelManagerSafe:
         allow_continue: bool = True,
     ) -> str:
         """Qwen ChatML generation capped at 300 max_tokens, repeat_penalty=1.15, repeat stop & optional continue."""
+        from services.vision_fix_v7 import wants_json
+
+        allow_j = wants_json(prompt)
         hist_list = _parse_history_lines(history=history, history_text=history_text)
         eff_tokens = min(max(int(max_tokens or NONTECH_MAX_TOKENS), NONTECH_MAX_TOKENS), NONTECH_MAX_TOKENS)
         qwen_prompt, stops = build_qwen_prompt(hist_list, prompt, doc_text=doc_text)
@@ -581,7 +584,7 @@ class DualModelManagerSafe:
                     NONTECH_REPEAT_PENALTY,
                 )
                 raw_no_tok = _SPECIAL.sub("", clean_special_leaks(raw)).strip()
-                text = dedup_repeated_lines(clean_nontech_output(raw))
+                text = dedup_repeated_lines(clean_nontech_output(raw, allow_json=allow_j))
                 if allow_continue and not has_repeated_line(raw_no_tok) and is_truncated_v2(raw_no_tok, "nontech"):
                     logger.info("[AutoContinue-NonTech] Output truncated cleanly; running 1 deduplicated continue pass...")
                     cont_prompt = build_continue_prompt_v2("nontech", text, prompt)
@@ -595,10 +598,10 @@ class DualModelManagerSafe:
                         0.3,
                         NONTECH_REPEAT_PENALTY,
                     )
-                    extra_clean = clean_nontech_output(extra)
+                    extra_clean = clean_nontech_output(extra, allow_json=allow_j)
                     extra_dedup = continue_without_repeat(text, extra_clean)
                     if extra_dedup:
-                        text = dedup_repeated_lines(clean_nontech_output(f"{text}\n{extra_dedup}"))
+                        text = dedup_repeated_lines(clean_nontech_output(f"{text}\n{extra_dedup}", allow_json=allow_j))
                 return text
             finally:
                 self._active_ops = max(0, self._active_ops - 1)
@@ -1011,20 +1014,27 @@ class DualModelManagerSafe:
         Qwen2-VL-2B multimodal completion (n_ctx=2048, max_tokens=120, temp=0, repeat_penalty=1.18, AutoContinue OFF).
         Falls back cleanly to Qwen 1.5B + extracted facts if vision unavailable or timed out.
         """
+        from services.vision_fix_v7 import ensure_text_response, facts_to_readable_text, wants_json
+
+        allow_j = wants_json(prompt)
+        clean_facts = doc_facts if allow_j else facts_to_readable_text(doc_facts)
         if not image_data_url:
-            return await self.generate_nontech_v2(prompt, doc_text=doc_facts, allow_continue=False)
+            out = await self.generate_nontech_v2(prompt, doc_text=clean_facts, allow_continue=False)
+            return ensure_text_response(out, allow_json=allow_j)
         res = await self.ingest_vision_once(
             [image_data_url],
-            f"Answer concisely in clear Hinglish/English based ONLY on the image crop/view. Do NOT repeat symbols or HTML.\nQuestion: {prompt}",
+            f"Answer clearly in natural plain text (Hinglish/English) based ONLY on the image crop/view. Do NOT output raw JSON, curly braces, or HTML unless explicitly asked.\nQuestion: {prompt}",
             max_tokens=min(int(max_tokens or VISION_CHAT_MAX_TOKENS), VISION_CHAT_MAX_TOKENS),
             timeout_sec=VISION_TIMEOUT_SEC,
             temperature=VISION_TEMPERATURE,
         )
         if res.get("ok") and res.get("text"):
-            return res["text"]
+            return ensure_text_response(res["text"], allow_json=allow_j)
         if res.get("timed_out"):
-            return "Vision analysis timed out (>90s) - try again with smaller file.\n\n" + await self.generate_nontech_v2(prompt, doc_text=doc_facts)
-        return await self.generate_nontech_v2(prompt, doc_text=doc_facts)
+            fb = await self.generate_nontech_v2(prompt, doc_text=clean_facts)
+            return "Vision analysis timed out (>90s) - try again with smaller file.\n\n" + ensure_text_response(fb, allow_json=allow_j)
+        fb = await self.generate_nontech_v2(prompt, doc_text=clean_facts)
+        return ensure_text_response(fb, allow_json=allow_j)
 
     def _warm_sync(self, want: str) -> bool:
         """Execute 1-token warmup strictly under _thread_lock; NEVER swap out loaded Vision."""

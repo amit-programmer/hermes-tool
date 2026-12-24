@@ -270,13 +270,18 @@ def route_decision(has_image, user_prompt):
 
 
 def build_answer_prompt(user_prompt, compressed_facts):
-    """Format user jaisa rakho. Har jawab me JSON mat thopo."""
+    """Format user jaisa rakho. Har jawab me JSON mat thopo — clear readable text do."""
+    from services.vision_fix_v7 import facts_to_readable_text, wants_json
+
+    facts_text = facts_to_readable_text(compressed_facts) if not wants_json(user_prompt) else str(compressed_facts)
+    if not facts_text:
+        facts_text = str(compressed_facts)
     return (
-        "Image facts (sirf yahi sach hai): " + str(compressed_facts) + "\n"
+        "Image facts (sirf yahi sach hai):\n" + facts_text + "\n"
         "Question: " + str(user_prompt) + "\n"
-        "Rules: Jawab sirf facts se do. Format question jaisa rakho - "
-        "JSON manga hai to sirf wahi keys do jo user ne mangi, "
-        "list mangi hai to list do, calculation manga hai to calculation dikhao. "
+        "Rules: Jawab sirf facts se clear, readable plain text (short sentences ya bullet points) me do. "
+        "Raw JSON format kabhi mat do jab tak user explicitly JSON na maange. "
+        "List mangi hai to list do, calculation manga hai to calculation dikhao. "
         "Fact nahi hai to bolo: image me nahi dikh raha. Number/name invent mat karo."
     )
 

@@ -217,6 +217,8 @@ from services.vision_engine_v5 import (
 )
 from services.vision_fix_v7 import (
     clean_poisoned_json,
+    ensure_text_response,
+    facts_to_readable_text,
     parse_caption as v7_parse_caption,
     region_colors as v7_region_colors,
     route_v7,
@@ -850,6 +852,11 @@ async def handle_chat(
         if want == "coding":
             # v4 vision_then_coding: send compressed facts (~400 tokens) instead of bloated raw JSON
             gen_doc_base = f"[COMPRESSED IMAGE FACTS]\n{compressed_v4}"
+        elif not requested_json_keys and not v7_wants_json(msg):
+            readable_ctx = facts_to_readable_text(facts_json)
+            if readable_ctx:
+                gen_doc_base = readable_ctx
+                compressed_v4 = readable_ctx
         ts_meta = facts_json.get("type_style") if isinstance(facts_json.get("type_style"), dict) else {}
         is_col_flag = facts_json.get("is_colored") if facts_json.get("is_colored") is not None else ts_meta.get("is_colored")
         if is_col_flag is False:
@@ -1054,13 +1061,12 @@ async def handle_chat(
                                     logger.debug(f"[VisionV7] Fallback to caption Q&A ({v5_chat_err})")
 
                             if not v5_tried:
-                                # P0: Use clean caption/traits/region_colors (NO 1-field DepthUpdate crop thrashing!)
-                                cap_txt = str(facts_json.get("caption") or "")
-                                cap_traits = ", ".join(facts_json.get("traits") or [])
-                                reg_c = f"center_colors={facts_json.get('center_colors')}, background_colors={facts_json.get('background_colors')}"
+                                # P0: Use clean human-readable caption/traits/region_colors (no raw JSON dump to model)
+                                readable_v6 = facts_to_readable_text(facts_json)
                                 compact_ctx = (
-                                    f"Caption: {cap_txt}\nTraits: {cap_traits}\n{reg_c}\n{v5_compress_facts(facts_json, max_chars=1200)}"
-                                    if cap_txt else v5_compress_facts(facts_json, max_chars=1600)
+                                    readable_v6
+                                    if (readable_v6 and not v7_wants_json(gen_msg))
+                                    else v5_compress_facts(facts_json, max_chars=1600)
                                 )
                                 prompt_for_ans = build_answer_prompt(gen_msg, compact_ctx)
                                 ans = await safe_dual_manager.generate_nontech_v2(
@@ -1144,6 +1150,8 @@ async def handle_chat(
         ans = sanitize_assistant_output(ans)
         if cache_cat == "image" and ans:
             ans = sanitize_vision_text(ans)
+        if ans and want != "coding" and not requested_json_keys and not v7_wants_json(msg):
+            ans = ensure_text_response(ans, allow_json=False)
         if ans and want == "coding" and "**File:**" not in ans and not is_big_code_request(msg):
             ans = format_code_with_filename(ans, msg)
         if cache_allowed and ans:
@@ -1328,6 +1336,8 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
                                 loop.call_soon_threadsafe(q_tok.put_nowait, ("done", None))
 
                         asyncio.create_task(asyncio.to_thread(_producer))
+                        prefix_buf = []
+                        buffering_json = None  # None=undecided, True=buffer JSON to text, False=stream immediately
                         while True:
                             kind, payload = await q_tok.get()
                             if kind == "err":
@@ -1337,6 +1347,30 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
                             if payload:
                                 acc_v5.append(payload)
                                 v5_stream_ok = True
+                                if buffering_json is None:
+                                    prefix_buf.append(payload)
+                                    joined_pre = "".join(prefix_buf).lstrip()
+                                    if not joined_pre:
+                                        continue
+                                    if joined_pre.startswith("{") or joined_pre.startswith("[") or joined_pre.startswith("```json"):
+                                        buffering_json = True
+                                        continue
+                                    if len(joined_pre) < 7 and ("```json".startswith(joined_pre) or joined_pre.startswith("```")):
+                                        continue
+                                    buffering_json = False
+                                    for p_tok in prefix_buf:
+                                        chunk = {
+                                            "id": completion_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created_ts,
+                                            "model": target_model,
+                                            "choices": [{"index": 0, "delta": {"content": p_tok}, "finish_reason": None}],
+                                        }
+                                        yield f"data: {json.dumps(chunk)}\n\n"
+                                    prefix_buf.clear()
+                                    continue
+                                if buffering_json:
+                                    continue
                                 chunk = {
                                     "id": completion_id,
                                     "object": "chat.completion.chunk",
@@ -1346,7 +1380,18 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
                                 }
                                 yield f"data: {json.dumps(chunk)}\n\n"
                         if v5_stream_ok:
-                            full_v5_ans = "".join(acc_v5).strip()
+                            full_v5_ans = ensure_text_response("".join(acc_v5).strip(), allow_json=False)
+                            if buffering_json or prefix_buf:
+                                emit_txt = full_v5_ans if buffering_json else "".join(prefix_buf)
+                                if emit_txt:
+                                    chunk = {
+                                        "id": completion_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created_ts,
+                                        "model": target_model,
+                                        "choices": [{"index": 0, "delta": {"content": emit_txt}, "finish_reason": None}],
+                                    }
+                                    yield f"data: {json.dumps(chunk)}\n\n"
                             if session and full_v5_ans:
                                 session.add_message("assistant", full_v5_ans)
                             _schedule_v5_bg_extract(img_src_peek, facts_json_peek, req.session_id)
@@ -1442,7 +1487,7 @@ async def chat_completions(req: ChatCompletionRequest, background_tasks: Backgro
 
                     raw_joined = sanitize_assistant_output("".join(acc))
                     if want_peek == "nontech":
-                        full_text = clean_nontech_output(raw_joined)
+                        full_text = clean_nontech_output(raw_joined, allow_json=v7_wants_json(clean_last_msg))
                     else:
                         fn_v3 = expected_fn_v3(clean_last_msg, detect_lang_v3(clean_last_msg))
                         full_text = format_code_with_filename(clean_coding_output(raw_joined, fn_v3), clean_last_msg)

@@ -8,6 +8,7 @@ Poisoned JSON aur swap-thrashing ka fix:
 5. Region colors: center colors vs background corners alag rakho (`region_colors`).
 6. Follow-up: route_v7() decide karega live_vision / caption_answer / identity_search / json_answer.
 """
+import json
 import re
 from collections import Counter
 
@@ -149,8 +150,179 @@ def route_v7(question, has_caption):
     return "caption_answer"       # fast, model swap nahi
 
 
+_NO_JSON_PAT = re.compile(
+    r"\b(?:json\s+(?:mat|nahi|na|band|hatao|remove|skip|avoid)|"
+    r"(?:mat|nahi|no|without|not|bina|never|avoid|dont|don't)\s+(?:do\s+)?json|"
+    r"text\s+(?:form|format|mode)\s+(?:me|mein|do|chahiye)|"
+    r"plain\s+text(?:\s+me)?)\b",
+    re.I,
+)
+
+
 def wants_json(question):
-    return "json" in (question or "").lower()
+    q = (question or "").lower()
+    if "json" not in q:
+        return False
+    if _NO_JSON_PAT.search(q):
+        return False
+    return True
+
+
+def _format_value_text(val):
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "Yes" if val else "No"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        s = val.strip()
+        return "" if s.upper() == "NOT MENTIONED" else s
+    if isinstance(val, list):
+        items = [_format_value_text(x) for x in val]
+        items = [x for x in items if x]
+        return ", ".join(items)
+    if isinstance(val, dict):
+        parts = []
+        for k, v in val.items():
+            fv = _format_value_text(v)
+            if fv:
+                label = str(k).replace("_", " ").strip().capitalize()
+                parts.append(f"{label}: {fv}")
+        return "; ".join(parts)
+    return str(val).strip()
+
+
+def facts_to_readable_text(facts_or_text):
+    """Convert image/media facts dict or raw JSON block into clean readable text (no raw {} JSON)."""
+    if isinstance(facts_or_text, dict):
+        data = facts_or_text
+    else:
+        raw = str(facts_or_text or "").strip()
+        if not raw:
+            return ""
+        m = re.search(r"\[UNIVERSAL MEDIA JSON\]\s*(\{.*?\})\s*\[/UNIVERSAL MEDIA JSON\]", raw, re.DOTALL)
+        if not m:
+            m = re.search(r"\[IMAGE FACTS JSON\]\s*(\{.*?\})\s*\[/IMAGE FACTS JSON\]", raw, re.DOTALL)
+        json_candidate = m.group(1) if m else raw
+        data = None
+        if json_candidate.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(json_candidate)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = None
+        if data is None:
+            # Strip raw JSON wrapper blocks if present so model doesn't copy them
+            cleaned = re.sub(r"\[UNIVERSAL MEDIA JSON\].*?\[/UNIVERSAL MEDIA JSON\]", "", raw, flags=re.DOTALL)
+            cleaned = re.sub(r"\[IMAGE FACTS JSON\].*?\[/IMAGE FACTS JSON\]", "", cleaned, flags=re.DOTALL)
+            return cleaned.strip()
+
+    lines = []
+    cap = _format_value_text(data.get("caption") or data.get("summary") or data.get("summary_detail"))
+    if cap:
+        lines.append(f"Summary: {cap}")
+    stype = _format_value_text(data.get("subject_type"))
+    if stype:
+        lines.append(f"Type: {stype}")
+    traits = _format_value_text(data.get("traits"))
+    if traits:
+        lines.append(f"Key details: {traits}")
+    texts = _format_value_text(data.get("texts") or data.get("ocr_text"))
+    if texts:
+        lines.append(f"Visible text: {texts}")
+    persons = _format_value_text(data.get("persons"))
+    if persons:
+        lines.append(f"People/Character: {persons}")
+    objs = _format_value_text(data.get("objects"))
+    if objs:
+        lines.append(f"Objects: {objs}")
+    center_c = _format_value_text(data.get("center_colors"))
+    bg_c = _format_value_text(data.get("background_colors"))
+    cols = _format_value_text(data.get("colors"))
+    if center_c or bg_c:
+        c_parts = []
+        if center_c:
+            c_parts.append(f"center: {center_c}")
+        if bg_c:
+            c_parts.append(f"background: {bg_c}")
+        lines.append(f"Colors: {', '.join(c_parts)}")
+    elif cols:
+        lines.append(f"Colors: {cols}")
+    layout = _format_value_text(data.get("layout"))
+    if layout:
+        lines.append(f"Layout: {layout}")
+    if str(stype).lower() == "diagram":
+        for dk, lbl in (("clients", "Clients"), ("server", "Server"), ("frameworks", "Frameworks"), ("storage", "Storage"), ("arrows", "Flow/Arrows")):
+            dv = _format_value_text(data.get(dk))
+            if dv:
+                lines.append(f"{lbl}: {dv}")
+    tspec = _format_value_text(data.get("type_specific"))
+    if tspec:
+        lines.append(f"Details: {tspec}")
+    nums = _format_value_text(data.get("numbers_in_image"))
+    if nums:
+        lines.append(f"Numbers visible: {nums}")
+    ident = data.get("identity") or data.get("identity_guess")
+    if isinstance(ident, dict):
+        res_info = ident.get("result") if isinstance(ident.get("result"), dict) else {}
+        id_name = _format_value_text(ident.get("name") or res_info.get("title"))
+        if id_name:
+            lines.append(f"Identity: {id_name}")
+    missing = _format_value_text(data.get("missing_fields"))
+    if missing:
+        lines.append(f"Not clearly visible: {missing}")
+    return "\n".join(lines).strip()
+
+
+def ensure_text_response(text, allow_json=False):
+    """If JSON was NOT requested, convert accidental raw JSON / fenced JSON into clear readable text."""
+    raw = (text or "").strip()
+    if not raw or allow_json:
+        return raw
+
+    fenced = re.search(r"```(?:json)?\s*([\{\[].*?[\}\]])\s*```", raw, re.DOTALL | re.I)
+    candidate = fenced.group(1).strip() if fenced else raw
+    if not (candidate.startswith("{") or candidate.startswith("[")):
+        return raw
+    try:
+        parsed = json.loads(candidate)
+    except Exception:
+        return raw
+
+    if isinstance(parsed, dict):
+        # Put direct answer/summary first, then clean bullet points for remaining fields
+        skip_internal = {
+            "schema_version", "version", "image_hash", "image_path", "file_type",
+            "meta", "face_boxes", "bubble_box", "field_meta", "compressed_facts",
+            "extract_pending", "vision_model", "has_face", "source", "missing",
+            "confidence", "overall_confidence",
+        }
+        out_lines = []
+        lead = ""
+        for primary_k in ("answer", "response", "text", "summary", "caption"):
+            v = _format_value_text(parsed.get(primary_k))
+            if v:
+                lead = v
+                break
+        if lead:
+            out_lines.append(lead)
+        for k, v in parsed.items():
+            if k in skip_internal or k in ("answer", "response", "text", "summary", "caption"):
+                continue
+            fv = _format_value_text(v)
+            if fv:
+                label = str(k).replace("_", " ").strip().capitalize()
+                out_lines.append(f"- {label}: {fv}")
+        formatted = "\n".join(out_lines).strip()
+        return formatted or facts_to_readable_text(parsed) or raw
+
+    if isinstance(parsed, list):
+        items = [f"- {_format_value_text(x)}" for x in parsed if _format_value_text(x)]
+        return "\n".join(items).strip() or raw
+
+    return raw
 
 
 def identity_query(traits):

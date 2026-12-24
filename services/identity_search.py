@@ -64,7 +64,8 @@ def answer_prompt(traits, verdict):
         "Status: %s\n"
         "Rule: confirmed hai to naam aur series pakka batao. "
         "possible hai to 'lagta hai' bolke batao. "
-        "not_confirmed hai to sirf traits batao, naam invent mat karo."
+        "not_confirmed hai to sirf traits batao, naam invent mat karo. "
+        "Jawab clear, natural plain text me do — raw JSON mat do."
         % (
             ", ".join(traits or []),
             r.get("title", ""),
